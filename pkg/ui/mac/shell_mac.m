@@ -112,8 +112,10 @@ typedef struct MacShell {
     float              traffic_light_top_pt;
     bool               applying_traffic_lights;
     bool               traffic_light_defaults_valid;
+    bool               traffic_light_defaults_rtl;
     bool               traffic_light_has_btn[3];
-    NSPoint            traffic_light_default_origin[3];
+    CGFloat            traffic_light_default_edge_x[3];
+    CGFloat            traffic_light_default_top_y[3];
     CGFloat            traffic_light_gap[2];
     bool               traffic_light_has_container_h;
     CGFloat            traffic_light_default_container_h;
@@ -2221,8 +2223,8 @@ static bool shell_is_fullscreen_or_entering(MacShell *s, NSWindow *win) {
 
 static bool shell_window_is_rtl(NSWindow *win) {
     NSUserInterfaceLayoutDirection dir = NSUserInterfaceLayoutDirectionLeftToRight;
-    if (win && win.contentView) {
-        dir = win.contentView.userInterfaceLayoutDirection;
+    if (win) {
+        dir = win.windowTitlebarLayoutDirection;
     } else if (NSApp) {
         dir = NSApp.userInterfaceLayoutDirection;
     }
@@ -2278,9 +2280,24 @@ static bool shell_capture_traffic_light_defaults(MacShell *s, NSWindow *win) {
         count++;
     }
     if (count == 0) return false;
+    bool rtl = shell_window_is_rtl(win);
+    s->traffic_light_defaults_rtl = rtl;
     for (int i = 0; i < 3; i++) {
         s->traffic_light_has_btn[i] = have[i];
-        s->traffic_light_default_origin[i] = have[i] ? btns[i].frame.origin : NSZeroPoint;
+        if (!have[i]) {
+            s->traffic_light_default_edge_x[i] = 0.0;
+            s->traffic_light_default_top_y[i] = 0.0;
+            continue;
+        }
+        NSView *sv = btns[i].superview;
+        NSRect bf = btns[i].frame;
+        NSRect sb = sv.bounds;
+        s->traffic_light_default_edge_x[i] = rtl
+            ? (NSMaxX(sb) - NSMaxX(bf))
+            : (NSMinX(bf) - NSMinX(sb));
+        s->traffic_light_default_top_y[i] = sv.isFlipped
+            ? (NSMinY(bf) - NSMinY(sb))
+            : (NSMaxY(sb) - NSMaxY(bf));
     }
     s->traffic_light_gap[0] = 0.0;
     s->traffic_light_gap[1] = 0.0;
@@ -2323,16 +2340,25 @@ static void shell_restore_traffic_lights(MacShell *s, NSWindow *win) {
         if (container) {
             shell_set_container_height_top_anchored(
                 container, s->traffic_light_default_container_h);
+            [container layoutSubtreeIfNeeded];
         }
     }
     for (int i = 0; i < 3; i++) {
         if (!s->traffic_light_has_btn[i]) continue;
         NSButton *btn = [win standardWindowButton:kTrafficLightKinds[i]];
         if (!btn || !btn.superview) continue;
-        NSPoint orig = s->traffic_light_default_origin[i];
-        NSPoint cur = btn.frame.origin;
-        if (fabs(cur.x - orig.x) >= 0.01 || fabs(cur.y - orig.y) >= 0.01) {
-            [btn setFrameOrigin:orig];
+        NSView *sv = btn.superview;
+        NSRect bf = btn.frame;
+        NSRect sb = sv.bounds;
+        CGFloat ox = s->traffic_light_defaults_rtl
+            ? (NSMaxX(sb) - s->traffic_light_default_edge_x[i] - NSWidth(bf))
+            : (NSMinX(sb) + s->traffic_light_default_edge_x[i]);
+        CGFloat oy = sv.isFlipped
+            ? (NSMinY(sb) + s->traffic_light_default_top_y[i])
+            : (NSMaxY(sb) - s->traffic_light_default_top_y[i] - NSHeight(bf));
+        if (isfinite(ox) && isfinite(oy) &&
+            (fabs(bf.origin.x - ox) >= 0.01 || fabs(bf.origin.y - oy) >= 0.01)) {
+            [btn setFrameOrigin:NSMakePoint(ox, oy)];
         }
     }
     s->traffic_light_defaults_valid = false;
@@ -2393,19 +2419,16 @@ static bool shell_apply_traffic_lights(MacShell *s) {
     CGFloat top_pt = (CGFloat)s->traffic_light_top_pt * ui_sc;
     if (!isfinite(start_pt) || !isfinite(top_pt)) return false;
 
-    // Clamp only the applied leading offset on narrow windows; keep the stored target intact.
-    CGFloat max_start = win_w - group_w;
-    if (max_start < 0.0) max_start = 0.0;
-    CGFloat applied_start = start_pt;
-    if (applied_start > max_start) applied_start = max_start;
-    if (applied_start < 0.0) applied_start = 0.0;
+    // Clamp only the applied offsets on narrow/short windows; keep stored targets intact.
+    CGFloat applied_start = fmin(fmax(0.0, start_pt), fmax(0.0, win_w - group_w));
+    CGFloat applied_top = fmin(fmax(0.0, top_pt), fmax(0.0, win_h - max_btn_h));
 
     s->applying_traffic_lights = true;
     if (s->traffic_light_has_container_h && first_super) {
         NSView *container = shell_titlebar_container_view(win, first_super);
         if (container) {
             CGFloat def_h = s->traffic_light_default_container_h;
-            CGFloat needed_h = top_pt + max_btn_h;
+            CGFloat needed_h = applied_top + max_btn_h;
             CGFloat target_h = def_h;
             if (needed_h > def_h) {
                 CGFloat capped = needed_h < win_h ? needed_h : win_h;
@@ -2433,7 +2456,7 @@ static bool shell_apply_traffic_lights(MacShell *s) {
         if (!sup) continue;
         // convertRect:fromView:nil maps window-space (bottom-left origin) into sup, honoring
         // sup.isFlipped so target_local.origin is always the button's frame origin.
-        NSRect target_win = NSMakeRect(bx, win_h - top_pt - btn_h[i], btn_w[i], btn_h[i]);
+        NSRect target_win = NSMakeRect(bx, win_h - applied_top - btn_h[i], btn_w[i], btn_h[i]);
         NSRect target_local = [sup convertRect:target_win fromView:nil];
         if (!isfinite(target_local.origin.x) || !isfinite(target_local.origin.y)) continue;
         NSPoint cur = btn.frame.origin;
@@ -6011,9 +6034,9 @@ uint64_t blood_ui_titlebar_insets(uint64_t host, float *out, uint64_t out_len) {
                 left_pt = max_x;
             }
         }
-        out[0] = shell_sanitize_clearance_pt(top_pt, ui_sc);
-        out[1] = shell_sanitize_clearance_pt(left_pt, ui_sc);
-        out[2] = shell_sanitize_clearance_pt(right_pt, ui_sc);
+        out[0] = shell_sanitize_clearance_pt(fmin(top_pt, win_h), ui_sc);
+        out[1] = shell_sanitize_clearance_pt(fmin(left_pt, win_w), ui_sc);
+        out[2] = shell_sanitize_clearance_pt(fmin(right_pt, win_w), ui_sc);
         return 1uLL;
     }
 }

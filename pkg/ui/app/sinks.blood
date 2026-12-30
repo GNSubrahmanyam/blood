@@ -10,6 +10,7 @@ struct WinDecl<WinId> {
     spec: ui.app.WindowSpec
     close_msg: Option<u64> = .None
     has_change: bool = false
+    priv traffic_light_inset: Option<ui.TrafficLightInset> = .None
 }
 
 @derive(Copy, Eq)
@@ -55,7 +56,6 @@ pub struct Shell<WinId, Msg> {
     ats: Vec<AtDecl> = []
     fds: Vec<FdDecl> = []
     hint: ui.Wakeup = .Idle
-    priv traffic_lights: Vec<Option<ui.TrafficLightInset>> = []
     priv last_win: Option<u64> = .None
     priv probe: ShellProbe<WinId> = .None
     priv probe_win: Option<WinId> = .None
@@ -68,7 +68,6 @@ pub fn Shell.new<WinId, Msg>() -> ui.app.Shell<WinId, Msg> { ui.app.Shell<WinId,
 /// Clears all per-turn declarations while keeping backing capacity for the next turn.
 pub fn Shell.clear<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
     sh.items.clear()
-    sh.traffic_lights.clear()
     sh.title_bytes.clear()
     sh.name_bytes.clear()
     sh.msgs.clear()
@@ -147,7 +146,7 @@ pub fn Shell.window_with<WinId: std.Copy + std.Eq, Msg>(mut sh: ui.app.Shell<Win
             sh.items[j].spec = spec
             sh.items[j].close_msg = .None
             sh.items[j].has_change = false
-            if j < sh.traffic_lights.len() { sh.traffic_lights[j] = .None }
+            sh.items[j].traffic_light_inset = .None
             sh.last_win = .Some(j)
             return
         }
@@ -196,14 +195,7 @@ pub fn Shell.traffic_light_inset<WinId, Msg>(
     if !(sh.probe is .None) { return }
     if sh.last_win is .Some(ix) && ix < sh.items.len() {
         if sh.items[ix].spec.kind is .Standard {
-            let need = ix + 1u64
-            if sh.traffic_lights.len() < need {
-                sh.traffic_lights.reserve(need - sh.traffic_lights.len())
-                while sh.traffic_lights.len() < need {
-                    sh.traffic_lights.push(.None)
-                }
-            }
-            sh.traffic_lights[ix] = .Some(inset)
+            sh.items[ix].traffic_light_inset = .Some(inset)
         }
     }
 }
@@ -281,14 +273,6 @@ pub fn Shell.fd<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, fd: i32, move msg:
 pub fn Shell.frame<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
     if !(sh.probe is .None) { return }
     sh.hint = .Now
-}
-
-/// Custom traffic-light inset declared for window `idx`, or `.None` when omitted.
-priv fn shell_traffic_light_inset<WinId, Msg>(
-    sh: ui.app.Shell<WinId, Msg>,
-    idx: u64,
-) -> Option<ui.TrafficLightInset> {
-    if idx < sh.traffic_lights.len() { sh.traffic_lights[idx] } else { .None }
 }
 
 /// Slice view of the title bytes for declared window `idx`.

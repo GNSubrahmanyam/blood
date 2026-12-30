@@ -260,8 +260,17 @@ pub fn Window.set_traffic_light_inset(
     mut sh: ui.Window,
     inset: Option<ui.TrafficLightInset>,
 ) -> bool needs { ui.WindowHost } {
-    provide { TrafficLightHost.Live } {
-        set_traffic_light_inset_with(sh.core.host_handle(), inset)
+    let host = sh.core.host_handle()
+    if host == 0u64 { return false }
+    match inset {
+        .None => {
+            ui.WindowHost.set_traffic_light_inset(host, TRAFFIC_LIGHT_DEFAULT, 0.0, 0.0) == 1u64
+        }
+        .Some(i) => {
+            let .Some(start) = sanitize_inset_coord(i.start) else { return false }
+            let .Some(top) = sanitize_inset_coord(i.top) else { return false }
+            ui.WindowHost.set_traffic_light_inset(host, TRAFFIC_LIGHT_CUSTOM, start, top) == 1u64
+        }
     }
 }
 
@@ -269,21 +278,11 @@ pub fn Window.set_traffic_light_inset(
 /// scale). Returns `TitlebarInsets {}` when closed, headless, panel/HUD, entering or in full
 /// screen, off the main thread, or unsupported. Non-finite or non-positive values become `0.0`.
 pub fn Window.titlebar_insets(sh: ui.Window) -> ui.TitlebarInsets needs { ui.WindowHost } {
-    provide { TrafficLightHost.Live } { titlebar_insets_with(sh.core.host_handle()) }
-}
-
-priv service TrafficLightHost {
-    fn set_inset(host: u64, mode: u64, start: f32, top: f32) -> u64
-    fn insets(host: u64, mut out: [f32]) -> u64
-}
-
-priv layer TrafficLightHost.Live: TrafficLightHost needs { ui.WindowHost } {
-    fn set_inset(host: u64, mode: u64, start: f32, top: f32) -> u64 {
-        ui.WindowHost.set_traffic_light_inset(host, mode, start, top)
-    }
-    fn insets(host: u64, mut out: [f32]) -> u64 {
-        ui.WindowHost.titlebar_insets(host, mut out)
-    }
+    let host = sh.core.host_handle()
+    if host == 0u64 { return ui.TitlebarInsets {} }
+    let slots: [f32; 3] = [0.0; 3]
+    let got = ui.WindowHost.titlebar_insets(host, mut slots)
+    decode_titlebar_insets(got, slots)
 }
 
 priv fn sanitize_inset_coord(v: f32) -> Option<f32> {
@@ -295,25 +294,8 @@ priv fn sanitize_clearance(v: f32) -> f32 {
     if !std.f32.is_finite(v) || !(v > 0.0) { 0.0 } else { v }
 }
 
-priv fn set_traffic_light_inset_with(
-    host: u64,
-    inset: Option<ui.TrafficLightInset>,
-) -> bool needs { TrafficLightHost } {
-    if host == 0u64 { return false }
-    match inset {
-        .None => TrafficLightHost.set_inset(host, TRAFFIC_LIGHT_DEFAULT, 0.0, 0.0) == 1u64,
-        .Some(i) => {
-            let .Some(start) = sanitize_inset_coord(i.start) else { return false }
-            let .Some(top) = sanitize_inset_coord(i.top) else { return false }
-            TrafficLightHost.set_inset(host, TRAFFIC_LIGHT_CUSTOM, start, top) == 1u64
-        }
-    }
-}
-
-priv fn titlebar_insets_with(host: u64) -> ui.TitlebarInsets needs { TrafficLightHost } {
-    if host == 0u64 { return ui.TitlebarInsets {} }
-    let slots: [f32; 3] = [0.0; 3]
-    if TrafficLightHost.insets(host, mut slots) != 1u64 { return ui.TitlebarInsets {} }
+priv fn decode_titlebar_insets(got: u64, slots: [f32]) -> ui.TitlebarInsets {
+    if got != 1u64 || slots.len() < 3u64 { return ui.TitlebarInsets {} }
     ui.TitlebarInsets {
         top: sanitize_clearance(slots[0u64]),
         left: sanitize_clearance(slots[1u64]),
