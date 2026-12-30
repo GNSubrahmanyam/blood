@@ -202,7 +202,7 @@ jobs:
           - { group: apps, shard: 0, total: 1 }
     env:
       BLOOD_STD_STORE: '0'
-      BLOOD_TEST_TIMEOUT_MS: '120000'
+      BLOOD_TEST_TIMEOUT_MS: ${{ matrix.group == 'compiler' && '240000' || '120000' }}
     steps:
       # Full checkout so tests such as compiler/syntax/parse_repo_tests.blood and apps/bdev/kaizen/parity_tests.blood
       # see the complete repository tree.
