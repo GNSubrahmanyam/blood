@@ -815,6 +815,10 @@ priv fn exec_lint_v2_hooked(
     } catch {
         fault => return qv2_b2b_qfault(fault, fmt)
     }
+    lint_k2_append_namespace_path(
+        mut disk, root, read, target_paths, sel_names, cfg,
+        mut report, mut contexts, mut finding_paths,
+    )
     let _ = blood.drive_core.finish_span(mut prof, pick)
     match fix {
         Option.Some(apply) => {
@@ -844,6 +848,101 @@ priv fn exec_lint_v2_hooked(
             if !inv.read_only_store && from_seal && read.records == 0 && cache_key is Option.Some(k) { lint_cache_write(inv.db, k, answer) }
             answer
         }
+    }
+}
+
+priv fn lint_k2_parse_namespace_facts(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    mf: blood.drive_core.ManifestFile,
+    mut scratch: blood.ParseScratch,
+) -> Option<(blood.lint.FileNamespaceFacts, str)> needs { std.os.Libc } {
+    let full = std.path.join_in(std.path.host_flavor(), root, mf.path)
+    let CliTextRead.Text { value: text } = cli_read_text_bounded(
+        mut disk, full, blood.drive_core.PKG_MANIFEST_MAX_BYTES,
+    ) else {
+        return .None
+    }
+    let parsed: Option<blood.Surface> = try {
+        .Some(blood.resolve.parse_for_unit_with_scratch(mf.path, mf.batch, text, mut scratch)?)
+    } catch {
+        blood.Rejected { .. } => .None
+    }
+    let .Some(tree) = parsed else { return .None }
+    let facts = blood.lint.collect_file_namespaces(mf.path, tree)
+    blood.parse_scratch_recycle(mut scratch, move tree)
+    .Some((facts, text))
+}
+
+/// Evaluates `multi_namespace_file` and `mixed_namespace_dir` over selected loaded production
+/// files (plus direct-child sibling files in touched directories for `mixed_namespace_dir`) using
+/// the compiler's own parser with `skip_bodies: true`. Skipped for symbol-only targets and when
+/// `blood_repo` is false.
+priv fn lint_k2_append_namespace_path(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    read: Qv2Read,
+    target_paths: Option<Set<str>>,
+    sel_names: Option<Set<str>>,
+    cfg: blood.lint.LintConfig,
+    mut report: blood.lint.LintReport,
+    mut contexts: Map<str, blood.diag.DiagSpanContext>,
+    mut finding_paths: Map<str, str>,
+) needs { std.os.Libc } {
+    if !cfg.blood_repo || sel_names is .Some { return }
+    let want_multi = !blood.lint.LintConfig.is_allowed(cfg, .MultiNamespaceFile)
+    let want_mixed = !blood.lint.LintConfig.is_allowed(cfg, .MixedNamespaceDir)
+    if !want_multi && !want_mixed { return }
+
+    let selected_set = Set.new<str>()
+    let selected_files: Vec<blood.drive_core.ManifestFile> = []
+    let touched_dirs = Set.new<str>()
+    for mf in read.program.files.view_of() {
+        if mf.is_test || (read.mounted_std && mf.path.starts_with("std/")) { continue }
+        if !blood.lint.is_namespace_path_file(cfg, mf.path) { continue }
+        if target_paths is .Some(wanted) && !wanted.contains(mf.path) { continue }
+        if selected_set.insert(mf.path.clone()) {
+            if want_mixed { let _ = touched_dirs.insert(std.path.parent(mf.path) ?? "") }
+            selected_files.push(mf.clone())
+        }
+    }
+    if selected_files.len() == 0u64 { return }
+
+    let scratch = blood.ParseScratch { keep_doc_text: false, skip_bodies: true }
+    let selected_facts: Vec<blood.lint.FileNamespaceFacts> = Vec.with_capacity(selected_files.len())
+    let selected_sources = Map.new<str, str>()
+    for mf in selected_files {
+        if lint_k2_parse_namespace_facts(mut disk, root, mf, mut scratch) is .Some((facts, text)) {
+            if facts.namespaces.len() > 0u64 {
+                selected_sources.insert(facts.path.clone(), move text)
+            }
+            selected_facts.push(move facts)
+        }
+    }
+    let peer_facts: Vec<blood.lint.FileNamespaceFacts> = []
+    if want_mixed && target_paths is .Some {
+        for mf in read.program.files.view_of() {
+            if mf.is_test || (read.mounted_std && mf.path.starts_with("std/")) { continue }
+            if selected_set.contains(mf.path) { continue }
+            if !blood.lint.is_namespace_path_file(cfg, mf.path) { continue }
+            if !touched_dirs.contains(std.path.parent(mf.path) ?? "") { continue }
+            if lint_k2_parse_namespace_facts(mut disk, root, mf, mut scratch) is .Some((facts, _)) {
+                peer_facts.push(move facts)
+            }
+        }
+    }
+    let emitted = blood.lint.namespace_path_findings(selected_facts.view_of(), peer_facts.view_of(), cfg)
+    for item in move emitted {
+        let key = item.finding.def_name.clone()
+        if !finding_paths.contains(key) {
+            finding_paths.insert(key.clone(), item.path.clone())
+        }
+        if !contexts.contains(key) {
+            if selected_sources.get_cloned(item.path) is .Some(src) {
+                contexts.insert(key, .Text { path: item.path.clone(), source: move src })
+            }
+        }
+        blood.lint.LintReport.push(mut report, move item.finding)
     }
 }
 
