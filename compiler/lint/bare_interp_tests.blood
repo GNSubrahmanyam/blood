@@ -566,7 +566,7 @@ test "bare_interp_access: raw-escaped r# fields match their unescaped name and k
         "impl std.Show for Color { fn show(c: Color, mut s: str) { () } }",
         "struct Rgb { r: u64 }",
         "impl std.Show for Rgb { fn show(c: Rgb, mut s: str) { () } }",
-        "struct Kw { r#mut: u64 }",
+        "struct Kw { r#mut: u64, r#move: u64 }",
         "impl std.Show for Kw { fn show(k: Kw, mut s: str) { () } }",
     ], "\n")
     let probes = std.text.join([
@@ -578,10 +578,12 @@ test "bare_interp_access: raw-escaped r# fields match their unescaped name and k
         "fn hash_digit(c: Rgb) -> str { \"$$c.r#1\" }",
         "fn hash_end(c: Rgb) -> str { \"$$c.r#\" }",
         "fn plain_raw(c: Rgb) -> str { \"$$c.r#r\" }",
+        "fn bare_mut(k: Kw) -> str { \"$$k.mut\" }",
+        "fn bare_move(k: Kw) -> str { \"$$k.move\" }",
     ], "\n")
     let src = "${hdr}${defs}\n${probes}\n"
     let surf = blood.parse(src)?
-    let base = (surf.items.len() - 8).to_u32()
+    let base = (surf.items.len() - 10).to_u32()
 
     let cases: Vec<(u32, str, str)> = [
         (0, "`$$u.r#type`", "`$${u.r#type}`"),
@@ -590,6 +592,8 @@ test "bare_interp_access: raw-escaped r# fields match their unescaped name and k
         (5, "`$$c.r`", "`$${c.r}`"),
         (6, "`$$c.r`", "`$${c.r}`"),
         (7, "`$$c.r#r`", "`$${c.r#r}`"),
+        (8, "`$$k.mut`", "`$${k.r#mut}`"),
+        (9, "`$$k.move`", "`$${k.r#move}`"),
     ]
     for (off, bad, fix) in cases {
         let rep = interp_test_lint(src, base + off, LintConfig.empty())?
@@ -598,6 +602,9 @@ test "bare_interp_access: raw-escaped r# fields match their unescaped name and k
         assert rep.findings[0].message.contains(fix)
         if off == 0 {
             assert rep.findings[0].suggestion is .Some(s) && s.contains("`$${u}.r#type`")
+        }
+        if off == 8 {
+            assert rep.findings[0].suggestion is .Some(s) && s.contains("`$${k}.mut`")
         }
     }
     assert interp_test_count(src, base + 2)? == 0

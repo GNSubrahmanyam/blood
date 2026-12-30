@@ -256,7 +256,8 @@ priv fn interp_flag_dot(
     mut out: LintReport,
 ) {
     let msg = "`$$${disp}.${member}` prints all of `${disp}`, then `.${member}`: "
-    msg.push("write `$${${disp}.${member}}`")
+    let access = blood.print.escape_path("${disp}.${member}")
+    msg.push("write `$${${access}}`")
     let help = "wrap the ${noun} in braces, or use `$${${disp}}.${member}` "
     help.push("to print `${disp}` followed by literal `.${member}`")
     flag_finding(mut out, .BareInterpAccess, subject.def_name, .Expr { id: c.show_eid }, msg, help)
