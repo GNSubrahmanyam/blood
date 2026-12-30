@@ -14,6 +14,13 @@
 //   have no ranked replacement, while raw per-module `depth` and `wrappers`
 //   counts remain in plain `blood map` and per-def `callers` and `wrapper`
 //   fields remain in `--hotspots` and `--outline` JSON.
+// - Incoming foreign `bool` values greater than `1` now trap `assertion_failed`
+//   across all FFI crossings (`@export`/`@c_fn`, `extern service` returns and
+//   `mut bool` out-parameters, C callbacks, Objective-C blocks, and Wasm32
+//   by-value single-leaf `bool` records) instead of reading bit 0 or
+//   normalizing any nonzero value to `true`. Pass strictly `0` or `1` from C
+//   and WebAssembly callers, and bind C functions returning arbitrary nonzero
+//   values (such as Win32 `BOOL`) as an integer instead of `bool`.
 
 Migration {
     schema_version: 1
