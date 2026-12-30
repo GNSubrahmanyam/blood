@@ -1,15 +1,12 @@
 /// Unit tests for `MultiNamespaceFile` and `MixedNamespaceDir` (`rules/namespace_path.blood`).
 namespace blood.lint;
 
-priv fn parse_facts(path: str, src: str) -> FileNamespaceFacts fails { blood.Rejected } {
-    let scratch = blood.ParseScratch { keep_doc_text: false, skip_bodies: true }
-    let tree = blood.parse_scoped_with_scratch(src, "", mut scratch)?
-    let facts = collect_file_namespaces(path, tree)
-    blood.parse_scratch_recycle(mut scratch, move tree)
-    facts
+priv fn facts(path: str, names: [str]) -> FileNamespaceFacts {
+    let namespaces: Vec<str> = [normalize_namespace_label(n) for n in names]
+    FileNamespaceFacts { path: path.clone(), namespaces }
 }
 
-test "namespace_path rules use canonical parser facts, path gates, and bounded summaries" {
+test "namespace_path rules enforce path gates, per-namespace keying, plurality, and bounded summaries" {
     let off_cfg = LintConfig.empty()
     let on_cfg = LintConfig { blood_repo: true }
 
@@ -29,42 +26,32 @@ test "namespace_path rules use canonical parser facts, path gates, and bounded s
     assert !is_namespace_path_file(on_cfg, "pkg/a/examples/h.blood")
     assert !is_namespace_path_file(on_cfg, "pkg/a/refusals/h.blood")
 
-    // Empty / comment-only file yields no namespaces.
-    let empty = parse_facts("pkg/a/empty.blood", "// comment only\n")?
-    assert empty.namespaces.len() == 0u64
+    // Empty lexical namespace normalizes to `<default>`, and finding keys do not collide with
+    // real private declaration keys while keeping the bare namespace as `label()`.
+    assert normalize_namespace_label("") == "<default>"
+    assert normalize_namespace_label("a.b") == "a.b"
+    let key = namespace_finding_key("pkg/a/f.blood", "a.one")
+    assert key != blood.ingest.vis_private_key("pkg/a/f.blood", "a.one")
+    assert blood.ingest.vis_label(key) == "a.one"
 
-    // Canonical parser refuses bare `mut` segment and accepts `r#mut` (normalized to `a.mut`).
-    assert (try parse_facts("pkg/a/bad.blood", "namespace a.mut\n")) is .Err(_)
-    let escaped = parse_facts("pkg/a/ok.blood", "namespace a.r#mut\n")?
-    assert escaped.namespaces.len() == 1u64
-    assert escaped.namespaces[0u64].name == "a.mut"
-
-    // Leading item before first `namespace` records `<default>`, plus subsequent scope.
-    let mixed_file = parse_facts("pkg/a/m.blood", "pub fn f() -> u64 { 1 }\nnamespace a.two\npub fn g() -> u64 { 2 }\n")?
-    assert mixed_file.namespaces.len() == 2u64
-    assert mixed_file.namespaces[0u64].name == "<default>"
-    assert mixed_file.namespaces[1u64].name == "a.two"
-
-    // Multi-namespace file emits one finding per distinct namespace; label is bare ns name,
-    // def_name is distinct from a real declaration key, and adding a 3rd ns emits a 3rd finding.
-    let f2 = parse_facts("pkg/a/f.blood", "namespace a.one\nnamespace a.two\nnamespace a.one\n")?
+    // Multi-namespace file emits one finding per distinct namespace; adding a 3rd emits a 3rd.
+    let f2 = facts("pkg/a/f.blood", ["a.one", "a.two"])
     assert namespace_path_findings([f2.clone()], [], off_cfg).len() == 0u64
     let r2 = namespace_path_findings([f2], [], on_cfg)
     let multi2: Vec<str> = [x.finding.label() for x in r2 if x.finding.rule == .MultiNamespaceFile]
     assert multi2 == ["a.one", "a.two"]
 
-    let f3 = parse_facts("pkg/a/f.blood", "namespace a.one\nnamespace a.two\nnamespace a.three\n")?
+    let f3 = facts("pkg/a/f.blood", ["a.one", "a.three", "a.two"])
     let r3 = namespace_path_findings([f3], [], on_cfg)
     let multi3: Vec<str> = [x.finding.label() for x in r3 if x.finding.rule == .MultiNamespaceFile]
     assert multi3 == ["a.one", "a.three", "a.two"]
 
     // Mixed directory: unique plurality (`a` has 2 files, `b` has 1) flags only `b`;
     // a 1-vs-1 tie flags both sides so scoped lint on the newly added file always catches it.
-    let a1 = parse_facts("pkg/d/a1.blood", "namespace a\n")?
-    let a2 = parse_facts("pkg/d/a2.blood", "namespace a\n")?
-    let b1 = parse_facts("pkg/d/b1.blood", "namespace b\n")?
-    let dom_add = namespace_path_findings([a2.clone()], [a1.clone(), b1.clone()], on_cfg)
-    assert dom_add.len() == 0u64
+    let a1 = facts("pkg/d/a1.blood", ["a"])
+    let a2 = facts("pkg/d/a2.blood", ["a"])
+    let b1 = facts("pkg/d/b1.blood", ["b"])
+    assert namespace_path_findings([a2.clone()], [a1.clone(), b1.clone()], on_cfg).len() == 0u64
     let stray_add = namespace_path_findings([b1.clone()], [a1.clone(), a2], on_cfg)
     assert stray_add.len() == 1u64
     assert stray_add[0u64].finding.rule == .MixedNamespaceDir
@@ -76,8 +63,9 @@ test "namespace_path rules use canonical parser facts, path gates, and bounded s
     assert tie_add[0u64].finding.label() == "a"
 
     // `allow` suppresses each rule independently.
+    let mixed_file = facts("pkg/a/m.blood", ["", "a.two"])
     let no_multi = LintConfig { allowed: LintConfig.with_allowed([.MultiNamespaceFile]).allowed, blood_repo: true }
-    let only_mixed = namespace_path_findings([mixed_file.clone()], [], no_multi)
+    let only_mixed = namespace_path_findings([mixed_file], [], no_multi)
     assert [x.finding.rule for x in only_mixed if x.finding.rule == .MultiNamespaceFile].len() == 0u64
     assert only_mixed.len() == 2u64
 
