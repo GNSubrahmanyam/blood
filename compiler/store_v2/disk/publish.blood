@@ -767,6 +767,7 @@ priv fn swap_checkpoint_with(mut s: Session, publish: bool, outer: Option<std.sy
     s.default_issued = next.base.default_issued
     s.durable_issued = next.base.issued
     s.tail_heads.clear()
+    s.heads_verified = true
     s.durable_count = next.base.count
     s.latest = next.base.last == s.store.tip
     s.base = .Some(move next.base)
@@ -855,11 +856,14 @@ priv fn reanchor_if_same_fence_with(mut s: Session, outer: Option<std.sys.FileId
     // pages below preserves failed-`audit` invariants.
     if !is_pure_compaction_shape(latest, inv.base, inv.frames.view_of()) { return false }
     if inv.count != s.durable_count || (s.sparse && inv.latest != s.latest) { fail DiskFault.Corrupt }
+    let heads_verified =
+        !(s.head is .Default) || !has_named_heads(latest, inv.base, inv.tail_heads)
     s.read_epoch += 1
     s.anchor = latest
     s.default_issued = inv.default_issued
     s.durable_issued = inv.store.issued
     s.tail_heads = move inv.tail_heads
+    s.heads_verified = heads_verified
     s.base = move inv.base
     s.frames = move inv.frames
     s.latest = inv.latest
@@ -885,6 +889,7 @@ priv fn publish_once(mut s: Session, outer: Option<std.sys.FileId>, mut cuts: Cu
         defer std.sys.close_quiet(move fd)
         let bfd: Option<std.os.Fd> = .None
         defer close_backing_fd(move bfd)
+        ensure_heads_verified_with(mut s, fd)?
         s.roots(fd, mut bfd)?
     }
     if session_should_compact(s, 1) {
@@ -894,6 +899,14 @@ priv fn publish_once(mut s: Session, outer: Option<std.sys.FileId>, mut cuts: Cu
     let detached = false
     let expected_head: Option<blood_core.PublishFence> =
         if s.head is .Default { .None } else { .Some(s.owner()) }
+    let next_tail: Option<TailHead> = if s.head is .Default {
+        .None
+    } else {
+        .Some(next_tail_head(
+            s.tail_heads, s.head, expected_head, s.anchor.std_genesis,
+            s.store.fence(), s.store.issued,
+        )?)
+    }
     let (anchor, frame, pinned, pin_kind) = {
         errdefer if detached { s.backing_index = .None }
         install_with(
@@ -910,7 +923,6 @@ priv fn publish_once(mut s: Session, outer: Option<std.sys.FileId>, mut cuts: Cu
             insert_std_genesis_version(mut s.store, s.history_len, g.directory.head.tree)
         }
     }
-    let prior_sg = s.anchor.std_genesis
     let added_len = frame.added.len()
     if added_len > 0 { s.latest = frame.added[added_len - 1] == s.store.tip }
     s.frames.push(Segment { start: frame.start, directory: move frame.directory })
@@ -918,9 +930,9 @@ priv fn publish_once(mut s: Session, outer: Option<std.sys.FileId>, mut cuts: Cu
     if s.head is .Default {
         s.default_issued = frame.issued
     } else {
-        track_tail_head(
-            mut s.tail_heads, s.head, frame.expected, prior_sg, frame.fence, frame.issued,
-        )?
+        if move next_tail is .Some(row) {
+            s.tail_heads.insert(s.head, move row)
+        }
         s.head_fence = .Some(frame.fence)
     }
     s.durable_issued = frame.issued
@@ -1251,6 +1263,7 @@ needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
     s.default_issued = 0
     s.durable_issued = 0
     s.tail_heads.clear()
+    s.heads_verified = true
     s.history_len = 1
     s.base = .Some(move next.base)
     s.directory.pages.clear()

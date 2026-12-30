@@ -393,6 +393,7 @@ priv fn prepare_counted(mut s: Session, base: blood_core.Snapshot, move edits: V
     defer std.sys.close_quiet(move fd)
     let bfd: Option<std.os.Fd> = .None
     defer close_backing_fd(move bfd)
+    ensure_heads_verified_with(mut s, fd)?
     if s.sparse && (!s.latest || s.current() != base) { admit_history_with(mut s, fd)? }
     prepare_admit(mut s, fd, mut bfd, base, edits.view_of())?
     let attempts = 0u64
@@ -426,6 +427,7 @@ pub fn Session.checkout(mut s: Session, at: blood_core.Snapshot) needs { std.sys
     if s.anchor.log_gen == std.u64.MAX { fail blood_core.SourceFault.Exhausted }
     s.read_epoch += 1
     s.admit_history()?
+    ensure_heads_verified(mut s)?
     s.store.select(at)?
     if s.store.serial <= s.anchor.log_gen { s.store.serial = s.anchor.log_gen + 1 }
     s.prefix = 0

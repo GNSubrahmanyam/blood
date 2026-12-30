@@ -23,7 +23,6 @@ priv struct HeadEntry {
 /// Replayed WAL-tail span for one non-`Default` head since the active `Base` (or genesis).
 @derive(Eq)
 priv struct TailHead {
-    priv id: HeadId
     priv first_expected: blood_core.PublishFence
     priv prior_std_genesis: Option<blood_core.SnapshotId>
     priv latest: blood_core.PublishFence
@@ -219,13 +218,47 @@ priv fn upsert_head_entry(
     }
 }
 
-priv fn find_tail_head_index(seen: [TailHead], id: HeadId) -> (bool, u64) {
-    let at = std.slice.partition_point(seen, |th: TailHead| -> bool { th.id.cmp(id) is .Less })
-    (at < seen.len() && seen[at].id == id, at)
+priv fn base_has_heads(base: Option<Base>) -> bool {
+    match base {
+        .Some(b) => b.heads is .Some(_)
+        .None => false
+    }
+}
+
+priv fn has_named_heads(
+    anchor: Anchor,
+    base: Option<Base>,
+    tail_heads: std.BTreeMap<HeadId, TailHead>,
+) -> bool {
+    anchor.heads is .Some(_) || base_has_heads(base) || !tail_heads.is_empty()
+}
+
+priv fn next_tail_head(
+    seen: std.BTreeMap<HeadId, TailHead>,
+    head: HeadId,
+    expected: Option<blood_core.PublishFence>,
+    prior_std_genesis: Option<blood_core.SnapshotId>,
+    fence: blood_core.PublishFence,
+    issued: u64,
+) -> TailHead fails { DiskFault } {
+    if head is .Default { fail DiskFault.Corrupt }
+    let .Some(exp) = expected else { fail DiskFault.Corrupt }
+    if seen.get_view(head) is .Some(prev) {
+        if exp != prev.latest || fence.generation.value <= prev.latest.generation.value {
+            fail DiskFault.Corrupt
+        }
+        return TailHead {
+            first_expected: prev.first_expected,
+            prior_std_genesis: prev.prior_std_genesis,
+            latest: fence,
+            latest_issued: issued,
+        }
+    }
+    TailHead { first_expected: exp, prior_std_genesis, latest: fence, latest_issued: issued }
 }
 
 priv fn track_tail_head(
-    mut seen: Vec<TailHead>,
+    mut seen: std.BTreeMap<HeadId, TailHead>,
     head: HeadId,
     expected: Option<blood_core.PublishFence>,
     prior_std_genesis: Option<blood_core.SnapshotId>,
@@ -233,20 +266,27 @@ priv fn track_tail_head(
     issued: u64,
 ) fails { DiskFault } {
     if head is .Default { return }
-    let .Some(exp) = expected else { fail DiskFault.Corrupt }
-    let (found, at) = find_tail_head_index(seen.view_of(), head)
-    if found {
-        if exp != seen[at].latest || fence.generation.value <= seen[at].latest.generation.value {
-            fail DiskFault.Corrupt
+    let row = next_tail_head(seen, head, expected, prior_std_genesis, fence, issued)?
+    seen.insert(head, move row)
+}
+
+priv fn check_absent_first_expected(
+    default_scope: blood_core.ContentDigest,
+    id: HeadId,
+    th: TailHead,
+    std_seed: Option<blood_core.Snapshot>,
+) fails { DiskFault } {
+    let seed = match th.prior_std_genesis {
+        .Some(sg) => {
+            let .Some(s) = std_seed else { fail DiskFault.Corrupt }
+            if s.id() != sg { fail DiskFault.Corrupt }
+            s
         }
-        seen[at].latest = fence
-        seen[at].latest_issued = issued
-        return
+        .None => genesis()
     }
-    let row = TailHead {
-        id: head, first_expected: exp, prior_std_genesis, latest: fence, latest_issued: issued,
+    if th.first_expected != absent_head_fence(default_scope, id, seed) {
+        fail DiskFault.Corrupt
     }
-    seen.insert(at, move row) ?? fail DiskFault.Corrupt
 }
 
 priv fn absent_head_fence(
@@ -346,7 +386,7 @@ priv fn reconcile_head_table(
     base: Option<Base>,
     anchor: Anchor,
     durable_issued: u64,
-    tail_heads: [TailHead],
+    tail_heads: std.BTreeMap<HeadId, TailHead>,
     std_seed: Option<blood_core.Snapshot>,
     mut reads: Reads,
 ) -> Vec<HeadEntry> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
@@ -381,25 +421,16 @@ priv fn reconcile_head_table(
         read_anchor_heads(fd, anchor, durable_issued, mut reads)?
     }
     let created = 0u64
-    for th in tail_heads {
-        match find_head_entry(base_entries.view_of(), th.id) {
+    for id in tail_heads.keys_cloned() {
+        let .Some(th) = tail_heads.get_view(id) else { fail DiskFault.Corrupt }
+        match find_head_entry(base_entries.view_of(), id) {
             .Some(be) => if th.first_expected != be.fence { fail DiskFault.Corrupt }
             .None => {
-                let seed = match th.prior_std_genesis {
-                    .Some(sg) => {
-                        let .Some(s) = std_seed else { fail DiskFault.Corrupt }
-                        if s.id() != sg { fail DiskFault.Corrupt }
-                        s
-                    }
-                    .None => genesis()
-                }
-                if th.first_expected != absent_head_fence(anchor.fence.scope, th.id, seed) {
-                    fail DiskFault.Corrupt
-                }
+                check_absent_first_expected(anchor.fence.scope, id, th, std_seed)?
                 created += 1
             }
         }
-        let .Some(le) = find_head_entry(live_entries.view_of(), th.id) else {
+        let .Some(le) = find_head_entry(live_entries.view_of(), id) else {
             fail DiskFault.Corrupt
         }
         if le.fence != th.latest || le.issued != th.latest_issued {
@@ -407,8 +438,7 @@ priv fn reconcile_head_table(
         }
     }
     for be in base_entries.view_of() {
-        let (touched, _) = find_tail_head_index(tail_heads, be.id)
-        if touched { continue }
+        if tail_heads.contains(be.id) { continue }
         let .Some(le) = find_head_entry(live_entries.view_of(), be.id) else {
             fail DiskFault.Corrupt
         }
@@ -430,4 +460,51 @@ priv fn durable_snapshot_at(
     let .Some(idx) = store.versions.index_of_opt(id) else { return .None }
     if idx >= history_len { return .None }
     .Some(store.history()[idx])
+}
+
+priv fn resolve_std_seed(
+    mut s: Session,
+    fd: std.os.Fd,
+) -> Option<blood_core.Snapshot> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let .Some(sg) = s.anchor.std_genesis else { return .None }
+    if durable_snapshot_at(s.store, s.history_len, sg) is .Some(snap) { return .Some(snap) }
+    if s.sparse {
+        if s.base is .Some(b) {
+            if archived(fd, b.history, sg, mut s.reads)? is .Some(snap) { return .Some(snap) }
+        }
+        admit_history_with(mut s, fd)?
+        if durable_snapshot_at(s.store, s.history_len, sg) is .Some(snap) { return .Some(snap) }
+    }
+    fail DiskFault.Corrupt
+}
+
+/// Reconcile a lazily opened `Default` session's durable `HeadTable` once before
+/// allocating a `DefId`, moving the cursor, or advancing `HEAD`.
+priv fn ensure_heads_verified_with(
+    mut s: Session,
+    fd: std.os.Fd,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if s.heads_verified { return }
+    if !has_named_heads(s.anchor, s.base, s.tail_heads) {
+        s.heads_verified = true
+        return
+    }
+    let std_seed = resolve_std_seed(mut s, fd)?
+    let _ = reconcile_head_table(
+        fd, s.base, s.anchor, s.durable_issued, s.tail_heads, std_seed, mut s.reads,
+    )?
+    s.heads_verified = true
+}
+
+priv fn ensure_heads_verified(
+    mut s: Session,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if s.heads_verified { return }
+    if !has_named_heads(s.anchor, s.base, s.tail_heads) {
+        s.heads_verified = true
+        return
+    }
+    let fd = read_part(s.dir, s.anchor.format, "objects")?
+    defer std.sys.close_quiet(move fd)
+    ensure_heads_verified_with(mut s, fd)?
 }

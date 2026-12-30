@@ -344,22 +344,10 @@ priv fn audit_session(
     admit_history_with(mut s, fd)?
     if s.history_len > s.store.versions.len() || s.history_len != s.durable_count { fail DiskFault.Corrupt }
     if std.sys.Fs.size(fd)? < s.anchor.extent { fail DiskFault.Corrupt }
-    let std_seed: Option<blood_core.Snapshot> = match s.anchor.std_genesis {
-        .Some(sg) => {
-            let .Some(snap) = durable_snapshot_at(s.store, s.history_len, sg) else {
-                fail DiskFault.Corrupt
-            }
-            .Some(snap)
-        }
-        .None => .None
-    }
-    let base_has_heads = match s.base {
-        .Some(b) => b.heads is .Some(_)
-        .None => false
-    }
-    if s.anchor.heads is .Some(_) || base_has_heads || s.tail_heads.len() != 0 {
+    let std_seed = resolve_std_seed(mut s, fd)?
+    if has_named_heads(s.anchor, s.base, s.tail_heads) {
         let entries = reconcile_head_table(
-            fd, s.base, s.anchor, s.durable_issued, s.tail_heads.view_of(),
+            fd, s.base, s.anchor, s.durable_issued, s.tail_heads,
             std_seed, mut s.reads,
         )?
         for e in entries {
@@ -369,6 +357,7 @@ priv fn audit_session(
             }
         }
     }
+    s.heads_verified = true
     s.blocks.clear()
     s.directory.pages.clear()
     let fresh = Forest.new()
@@ -572,7 +561,9 @@ priv fn read_records(
 /// when `dir` holds a digest-only `backing.seal` (never resolved from `dir` itself). Under
 /// `BackingVerify.Audit`, a published `backing.seal` store is audited in full while holding the
 /// shared `$dir/owner` lock. For `HeadId.Default`, reads no `HeadTable` except on that sealed
-/// `BackingVerify.Audit` path, which runs `audit_session` and reconciles the table. For an absent
+/// `BackingVerify.Audit` path, which runs `audit_session` and reconciles the table; the first
+/// `prepare`, `checkout`, or `publish` on a `Default` session whose store has named heads
+/// reconciles `HeadTable` before allocating or advancing `HEAD`. For an absent
 /// named head, returns a session at generation 0 seeded from `std_genesis` (when recorded) or
 /// `genesis()`, preserving the store-wide `issued` watermark so new `DefId`s never collide with
 /// other heads.
@@ -611,10 +602,11 @@ priv fn session_at(
     let history_len = inv.store.versions.len()
     let sparse = thin && (inv.count > history_len || inv.base is .Some(_))
     let durable_issued = inv.store.issued
+    let heads_verified = !(head is .Default) || !has_named_heads(anchor, inv.base, inv.tail_heads)
     let session = Session {
         dir: dir.clone(), store: move inv.store, anchor, head, head_fence: inv.head_fence,
         default_issued: inv.default_issued, durable_issued,
-        tail_heads: move inv.tail_heads,
+        tail_heads: move inv.tail_heads, heads_verified,
         history_len, base: move inv.base, directory: Directory { pages: [] },
         frames: move inv.frames, durable_count: inv.count,
         std_backing_dir: normalize_std_backing_dir(std_backing_dir),

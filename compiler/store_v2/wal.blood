@@ -98,7 +98,8 @@ pub struct Session {
     priv head_fence: Option<blood_core.PublishFence> = .None
     priv default_issued: u64 = 0
     priv durable_issued: u64 = 0
-    priv tail_heads: Vec<TailHead> = []
+    priv tail_heads: std.BTreeMap<HeadId, TailHead> = std.BTreeMap.new()
+    priv heads_verified: bool = false
     priv history_len: u64
     priv base: Option<Base>
     priv directory: Directory
@@ -229,7 +230,8 @@ pub fn Session.release_heap(mut s: Session) {
     s.store = empty_sentinel([s.anchor.fence.scope, owner_scope])
     s.default_issued = 0
     s.durable_issued = 0
-    s.tail_heads = []
+    s.tail_heads = std.BTreeMap.new()
+    s.heads_verified = false
     s.history_len = s.store.versions.len()
     s.base = .None
     s.directory = Directory { pages: [] }

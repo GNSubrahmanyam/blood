@@ -130,7 +130,7 @@ priv struct Inventory {
     priv latest: bool
     priv head_fence: Option<blood_core.PublishFence>
     priv default_issued: u64
-    priv tail_heads: Vec<TailHead>
+    priv tail_heads: std.BTreeMap<HeadId, TailHead>
 }
 
 /// The checkpoint seal commits to the header, the two paged indexes and the exact ticket ledger.
@@ -147,7 +147,7 @@ priv fn inventory(
     let store = Store.new(0, "")
     let prior: Option<Anchor> = .None
     let frames: Vec<Segment> = []
-    let seen_heads: Vec<TailHead> = []
+    let seen_heads: std.BTreeMap<HeadId, TailHead> = std.BTreeMap.new()
     let default_issued = 0u64
     let frontier = Frontier { last: genesis(), count: 1 }
     let at = 0u64
@@ -221,25 +221,21 @@ priv fn inventory(
         }
     }
     if prior != Option.Some(anchor) { fail DiskFault.Corrupt }
-    let base_has_heads = match base {
-        .Some(b) => b.heads is .Some(_)
-        .None => false
-    }
-    if anchor.heads is .None && (seen_heads.len() != 0 || base_has_heads) {
+    let has_base_heads = base_has_heads(base)
+    if anchor.heads is .None && (!seen_heads.is_empty() || has_base_heads) {
         fail DiskFault.Corrupt
     }
     let head_fence: Option<blood_core.PublishFence> = if head is .Default {
-        if !base_has_heads {
-            for th in seen_heads.view_of() {
-                let seed = match th.prior_std_genesis {
-                    .Some(sg) => {
-                        earlier(store, fd, frontier, sg, mut reads)? ?? fail DiskFault.Corrupt
-                    }
-                    .None => genesis()
+        if !has_base_heads && !seen_heads.is_empty() {
+            let std_seed: Option<blood_core.Snapshot> = .None
+            for id in seen_heads.keys_cloned() {
+                let .Some(th) = seen_heads.get_view(id) else { fail DiskFault.Corrupt }
+                if th.prior_std_genesis is .Some(sg) && std_seed is .None {
+                    let snap = earlier(store, fd, frontier, sg, mut reads)?
+                        ?? fail DiskFault.Corrupt
+                    std_seed = .Some(snap)
                 }
-                if th.first_expected != absent_head_fence(anchor.fence.scope, th.id, seed) {
-                    fail DiskFault.Corrupt
-                }
+                check_absent_first_expected(anchor.fence.scope, id, th, std_seed)?
             }
         }
         .None
@@ -251,7 +247,7 @@ priv fn inventory(
             .None => .None
         }
         let entries = reconcile_head_table(
-            fd, base, anchor, store.issued, seen_heads.view_of(), std_seed, mut reads,
+            fd, base, anchor, store.issued, seen_heads, std_seed, mut reads,
         )?
         if find_head_entry(entries.view_of(), head) is .Some(entry) {
             let id = entry.snapshot.id()
