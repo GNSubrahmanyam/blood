@@ -130,11 +130,12 @@ pub fn compress_block_with_dict_into(
 pub fn compress_block_with_dict(src: [u8], dict: [u8]) -> Vec<u8> fails { Error } {
     let bound: u64 = compress_bound(src.len)
     if bound == 0u64 { fail Error.OutputTooLarge }
-    let out: Vec<u8> = Vec.with_capacity_u8(bound)
-    let _ = out.write_zeroed_u8(bound, |mut dst: [u8]| -> u64 {
-        let sc: CompressScratch = CompressScratch.new()
-        compress_block_slice_with_dict_accel(src, dict, mut dst, 1u32, mut sc)?
-    })
+    let sc: CompressScratch = CompressScratch.new()
+    let out: Vec<u8> = Vec.zeroed_u8(bound)
+    let wrote: u64 = compress_block_slice_with_dict_accel(
+        src, dict, mut out.view_of_mut(), 1u32, mut sc,
+    )?
+    out.truncate(wrote)
     out
 }
 
