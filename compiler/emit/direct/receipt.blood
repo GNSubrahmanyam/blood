@@ -930,23 +930,18 @@ priv fn emit_attach_missed_sources(
 
 priv fn emit_body_fault(fault: blood.query.BodyFault) -> EmitFault {
     match fault {
-        .Missing => EmitFault.StoreIo { path: "close-cache unit body", code: std.os.ENOENT }
-        .Damaged => EmitFault.StoreCorrupt { what: "close-cache unit body", at: 0u64 }
+        .Missing => EmitFault.LazyBodyInvalid { message: "close-cache unit body missing" }
+        .Damaged => EmitFault.LazyBodyInvalid { message: "close-cache unit body damaged" }
         .Storage => EmitFault.StoreIo { path: "close-cache unit body", code: std.os.EIO }
     }
 }
 
-/// Materializes the still-lazy units at `idxs` in `prog`, evicting a writable close-cache manifest
-/// on `Missing` or `Damaged` so the next build does not wedge on a broken bucket.
+/// Materializes the still-lazy units at `idxs` in `prog` via `CloseBodyStore.load_verified`.
 priv fn emit_materialize_bundle_indices(
     mut prog: blood.query.ClosedBundle, idxs: [u64],
 ) needs { std.os.Libc } fails { EmitFault } {
     if idxs.is_empty() || !prog.has_body_store() { return }
-    let res = provide { std.sys.SystemFs } { try prog.materialize_units(idxs) }
-    if res is .Err(fault) {
-        if fault is .Missing | .Damaged {
-            provide { std.sys.SystemFs } { prog.invalidate_body_store_for(idxs) }
-        }
+    if (provide { std.sys.SystemFs } { try prog.materialize_units(idxs) }) is .Err(fault) {
         fail emit_body_fault(fault)
     }
 }
@@ -956,12 +951,7 @@ priv fn emit_materialize_all_bundle(
     mut prog: blood.query.ClosedBundle,
 ) needs { std.os.Libc } fails { EmitFault } {
     if !prog.has_body_store() { return }
-    let res = provide { std.sys.SystemFs } { try prog.materialize_all() }
-    if res is .Err(fault) {
-        if fault is .Missing | .Damaged {
-            let idxs: Vec<u64> = [i for i in 0..prog.units.len() if prog.units[i].is_lazy()]
-            provide { std.sys.SystemFs } { prog.invalidate_body_store_for(idxs.view_of()) }
-        }
+    if (provide { std.sys.SystemFs } { try prog.materialize_all() }) is .Err(fault) {
         fail emit_body_fault(fault)
     }
 }
@@ -1009,47 +999,37 @@ priv fn emit_materialize_fn_unit_slots(
 ) needs { std.os.Libc } fails { EmitFault } {
     if slots.is_empty() { return }
     let need: Vec<u64> = []
-    let refs: Vec<blood.query.LazyBodyRef> = []
+    let items: Vec<blood.query.LazyUnitBody> = []
     {
-        let fn_vals = fn_units.values_view()
-        let n = fn_vals.len()
-        let dedup = slots.len() > 1u64
-        let seen = if dedup { Set.with_capacity<u64>(slots.len()) } else { Set.new<u64>() }
+        let vals = fn_units.values_view_mut()
+        let n = vals.len()
         for at in slots {
-            if at < n && fn_vals[at].lazy is .Some(lb) && (!dedup || seen.insert(at)) {
-                need.push(at)
-                refs.push(lb.handle)
+            if at < n {
+                if std.mem.take(mut vals[at].lazy) is .Some(lb) {
+                    need.push(at)
+                    items.push(move lb)
+                }
             }
         }
     }
     if need.is_empty() { return }
-    let res = provide { std.sys.SystemFs } { try store.load_many(refs.view_of()) }
+    let res = provide { std.sys.SystemFs } { try store.load_verified(items.view_of()) }
+    let vals = fn_units.values_view_mut()
     let loaded = match move res {
         .Ok(v) => move v
         .Err(fault) => {
-            if fault is .Missing | .Damaged {
-                provide { std.sys.SystemFs } { let _ = store.invalidate_if_broken(refs.view_of()) }
+            let k: u64 = 0u64
+            for lb in move items {
+                vals[need[k]].lazy = .Some(move lb)
+                k += 1u64
             }
             fail emit_body_fault(fault)
         }
     }
-    if loaded.len() != need.len() { fail emit_body_fault(.Damaged) }
-    {
-        let fn_vals = fn_units.values_view()
-        for k in 0..need.len() {
-            if fn_vals[need[k]].lazy is .Some(lb) && !lb.matches_unit(loaded[k]) {
-                provide { std.sys.SystemFs } { store.invalidate_bucket(lb.handle) }
-                fail emit_body_fault(.Damaged)
-            }
-        }
-    }
-    let vals = fn_units.values_view_mut()
     let k: u64 = 0u64
     for u in move loaded {
-        let at = need[k]
+        vals[need[k]].unit = move u
         k += 1u64
-        vals[at].unit = move u
-        vals[at].lazy = .None
     }
 }
 

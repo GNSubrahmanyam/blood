@@ -904,7 +904,7 @@ priv fn emit_build_direct_input_scanned_labeled_for(
             disk_cached, objs_dir, path,
         )?
     } else {
-        emit_scan_flags_saved_lazy(
+        emit_scan_flags_saved_with(
             move loaded, mut prog, const_by_hash, false, emitter, workers, mut cache,
             disk_cached, objs_dir, path,
         )?

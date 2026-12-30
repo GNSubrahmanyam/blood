@@ -573,7 +573,7 @@ priv fn qv2_run_observing_cc(raw_inv: CliInvocation, root: str, mut lib: QuerySt
 }
 
 @derive(Copy, Eq)
-priv enum Qv2RetryFault { Absent, Retryable }
+priv enum Qv2RetryFault { Absent, Retryable, LazyBodyInvalid }
 
 priv fn qv2_is_retryable_query_fault(fault: blood.query.QueryFault) -> bool {
     fault is .Source(.Superseded) | .Disk(.Superseded) | .Cache(.Stale)
@@ -594,12 +594,16 @@ priv fn qv2_run_with_warnings(raw_inv: CliInvocation, root: str, mut lib: QueryS
     let can_retry = raw_inv.cmd is .Check { .. } && !raw_inv.read_only_store && db != ""
         && !(opts.script_source is .Some(s) && s.default_ns != "")
     let base_warnings = warnings.len()
+    let was_local_std_cand = lib.local_std_candidate
     let active_store_dir = k2_store_dir(db)
-    let result = loop (attempt: u64 = 0) {
+    let result = loop (attempt: u64 = 0, close_mode: Qv2CloseMode = .Default) {
         if attempt > 0 {
             active_store_dir = k2_store_dir(db)
             warnings.truncate(base_warnings)
             observed_cc = .None
+            // Re-arm an admitted local-std candidate so the retry strips `std/` from the freshly
+            // discovered program instead of colliding in `QueryStd.mount`.
+            if was_local_std_cand && lib.dir != "" { lib.local_std_candidate = true }
         }
         let observed_anchor: Option<blood.store_v2.Anchor> = .None
         let retry_fault = Qv2RetryFault.Absent
@@ -611,13 +615,16 @@ priv fn qv2_run_with_warnings(raw_inv: CliInvocation, root: str, mut lib: QueryS
         let out = qv2_run_in_resident_body(
             raw_inv, root, mut lib, identity, mut prof, opts,
             mut active_store_dir, mut warnings, mut observed_cc,
-            reset_policy, mut observed_anchor, mut retry_fault,
+            reset_policy, mut observed_anchor, mut retry_fault, close_mode,
         )?
+        if retry_fault is .LazyBodyInvalid && close_mode is .Default {
+            continue(attempt + 1, .Eager)
+        }
         if can_retry && attempt < K2_TEST_SUPERSEDED_MAX_RETRIES
             && retry_fault is .Retryable
             && k2_external_head_advanced(active_store_dir, observed_anchor)
         {
-            continue(attempt + 1)
+            continue(attempt + 1, close_mode)
         }
         break move out
     }
@@ -694,7 +701,7 @@ priv fn qv2_wants_std_proofs(sites: ImportSites, upstream_mounted: bool, staged_
     has_fresh_genesis(sites) || (upstream_mounted && staged_edit)
 }
 
-priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, opts: Qv2RunOpts, mut active_store_dir: str, mut warnings: Vec<str>, mut observed_cc: Option<ObservedBuildCc>, reset_policy: BackingResetPolicy, mut observed_anchor: Option<blood.store_v2.Anchor>, mut retry_fault: Qv2RetryFault) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, opts: Qv2RunOpts, mut active_store_dir: str, mut warnings: Vec<str>, mut observed_cc: Option<ObservedBuildCc>, reset_policy: BackingResetPolicy, mut observed_anchor: Option<blood.store_v2.Anchor>, mut retry_fault: Qv2RetryFault, close_mode: Qv2CloseMode = .Default) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     if query_v2_validate(raw_inv) is .Unsupported {
         let verb = if raw_inv.verb != "" { raw_inv.verb.clone() } else if raw_inv.cmd is .Test { "test" } else { "" }
         let msg = if verb != "" {
@@ -1981,6 +1988,7 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
             output_mode: opts.output_mode
             script_source: opts.script_source
             trap_sites_pin: move trap_sites_pin
+            close_mode
         }
         product.cc_capture = opts.cc_capture
         let built = try qv2_artifacts(mut cs, artifacts_env, mut sites, mut lazy, mut disk, mut prof, mut phase, mut product, move prefetched_links, move prefetched_sources)
@@ -1995,6 +2003,7 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
         blood.drive_core.advance_span(mut prof, mut phase, .Render)
         match move built {
             .Err(reason) => {
+                if reason.reason is .LazyBodyInvalid { retry_fault = .LazyBodyInvalid }
                 return qv2_host_refused(reason, fmt, 1u8)
             }
             .Ok(.Ir(report)) => {

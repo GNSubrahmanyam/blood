@@ -2,6 +2,24 @@
 /// materialization, manifest invalidation, and verbatim dirty-bucket 32-unit group reuse.
 namespace blood.query;
 
+/// Test-only convenience wrapper around `close_encode_bucket_with` with fresh scratch and no reuse.
+priv fn close_encode_bucket(
+    units: [FinalUnit], idxs: [u64],
+) -> Option<(Vec<u8>, blood_core.ContentDigest, u32)> {
+    let raw: Vec<u8> = []
+    let bodies: Vec<u8> = []
+    let scratch = std.compress.zstd.CompressScratch.new()
+    close_encode_bucket_with(units, idxs, .None, mut raw, mut bodies, mut scratch)
+}
+
+priv layer Fs.BstOpenEio(target: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == target { fail std.sys.io_of(std.os.EIO, path) }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
 @derive(Copy, Eq)
 priv enum BstQuotes { None, Two }
 
@@ -142,11 +160,11 @@ test "body_store: v14 chunked header-only read, selective load_many, dedup, and 
         let store = close_body_store_new(.None)
         close_body_store_insert(mut store, "/cache", key, 0u64, bref0, hdr0.chunks.view_of())
         close_body_store_insert(mut store, "/cache", key, 5u64, bref1, hdr1.chunks.view_of())
-        assert store.load_many([])?.is_empty()
+        assert close_load_many(store, [])?.is_empty()
 
         // Out-of-order across buckets, shared chunk (units 2 & 3), plus duplicate handle.
         let req: Vec<LazyBodyRef> = [r0[3], r0[2], r1[0], r0[0], r0[2]]
-        let got = store.load_many(req.view_of())?
+        let got = close_load_many(store, req.view_of())?
         assert got.len() == 5
         assert blood_core.packed(got[0]) == blood_core.packed(units[3].unit.unit)
         assert blood_core.packed(got[1]) == blood_core.packed(units[2].unit.unit)
@@ -154,27 +172,27 @@ test "body_store: v14 chunked header-only read, selective load_many, dedup, and 
         assert blood_core.packed(got[3]) == blood_core.packed(units[0].unit.unit)
         assert blood_core.packed(got[4]) == blood_core.packed(units[2].unit.unit)
 
-        assert (try store.load_many([r0[1]])) is .Err(BodyFault.Damaged)
-        assert (try empty_store.load_many([r0[0]])) is .Err(BodyFault.Damaged)
+        assert (try close_load_many(store, [r0[1]])) is .Err(BodyFault.Damaged)
+        assert (try close_load_many(empty_store, [r0[0]])) is .Err(BodyFault.Damaged)
 
         // Out-of-bounds chunk / slice / metadata mismatch -> Damaged; truncated -> Damaged; removed -> Missing.
         let bad_chunk = r0[0]
         bad_chunk.chunk = 99u32
-        assert (try store.load_many([bad_chunk])) is .Err(BodyFault.Damaged)
+        assert (try close_load_many(store, [bad_chunk])) is .Err(BodyFault.Damaged)
         let bad_end = r0[3]
         bad_end.in_len = bad_end.in_len + 1u32
-        assert (try store.load_many([bad_end])) is .Err(BodyFault.Damaged)
+        assert (try close_load_many(store, [bad_end])) is .Err(BodyFault.Damaged)
         let bad_len = r0[0]
         bad_len.body_len = bad_len.body_len + 1u32
-        assert (try store.load_many([bad_len])) is .Err(BodyFault.Damaged)
+        assert (try close_load_many(store, [bad_len])) is .Err(BodyFault.Damaged)
         let bad_urefs = r0[0]
         bad_urefs.urefs_len = bad_urefs.urefs_len + 1u32
-        assert (try store.load_many([bad_urefs])) is .Err(BodyFault.Damaged)
+        assert (try close_load_many(store, [bad_urefs])) is .Err(BodyFault.Damaged)
 
         std.sys.Fs.write_atomic(p1, f1.view_of()[0..f1.len() - 1u64])?
-        assert (try store.load_many([r1[0]])) is .Err(BodyFault.Damaged)
+        assert (try close_load_many(store, [r1[0]])) is .Err(BodyFault.Damaged)
         std.sys.Fs.remove(p1)?
-        assert (try store.load_many([r1[0]])) is .Err(BodyFault.Missing)
+        assert (try close_load_many(store, [r1[0]])) is .Err(BodyFault.Missing)
     }
 }
 
@@ -211,6 +229,28 @@ test "body_store: verbatim 32-unit group reuse matches fresh encode and rejects 
     ) ?? fail NotFound {}
     assert f_reuse == f_fresh && d_reuse == d_fresh && hl_reuse == hl_fresh
 
+    // Observable verbatim-copy proof: a sentinel byte flipped inside group 0's prior raw frame
+    // appears unchanged in the encoded output, while a sentinel byte in dirty group 1 is ignored
+    // because group 1 is freshly re-encoded.
+    let tagged = close_build_body_reuse(f0.clone(), bref0, dirty) ?? fail NotFound {}
+    let .Some(rg0) = tagged.groups[0] else { fail NotFound {} }
+    let g0_off = rg0.raw_off.to_u64()
+    let g0_len = rg0.raw_len.to_u64()
+    let g0_probe = g0_off + CLOSE_FRAME_HEADER
+    let g1_probe = g0_off + g0_len + CLOSE_FRAME_HEADER
+    assert g1_probe < tagged.raw.len()
+    let sentinel = tagged.raw[g0_probe] ^ 0x5au8
+    tagged.raw[g0_probe] = sentinel
+    tagged.raw[g1_probe] = tagged.raw[g1_probe] ^ 0x5au8
+    let (f_tagged, _, hl_tagged) = close_encode_bucket_with(
+        units.view_of(), idxs.view_of(), .Some(tagged), mut raw, mut bodies, mut sc,
+    ) ?? fail NotFound {}
+    assert hl_tagged == hl_fresh && f_tagged.len() == f_fresh.len()
+    let out_g0 = hl_tagged.to_u64()
+    assert f_tagged[out_g0 + CLOSE_FRAME_HEADER] == sentinel
+    assert f_tagged[out_g0 + CLOSE_FRAME_HEADER] != f_fresh[out_g0 + CLOSE_FRAME_HEADER]
+    assert f_tagged.view_of()[out_g0 + g0_len..f_tagged.len()] == f_fresh.view_of()[out_g0 + g0_len..f_fresh.len()]
+
     // Zero content_digest is rejected on encode and decode.
     let zero_u = bst_unit(20, 32, .None)
     zero_u.content_digest = blood.zero_hash()
@@ -242,6 +282,16 @@ test "body_store: verbatim 32-unit group reuse matches fresh encode and rejects 
     let (zhf, zhd) = close_frame_encode(.Bucket, blood_core.packed(zero_hdr).view_of()) ?? fail NotFound {}
     let zfl = (zhf.len() + (f0.len() - hl0.to_u64())).to_u32()
     assert close_decode_bucket_header_with(zhf.view_of(), zhd, zhf.len().to_u32(), zfl, n.to_u32(), mut dsc, mut plain) is .None
+
+    // Aggregate plaintext across header + chunks must stay within QUERY_UNPACK_LIMIT.
+    assert hdr.chunks.len() >= 2u64
+    let big_hdr = CloseBucketHeader { heads: hdr.heads.clone(), chunks: hdr.chunks.clone() }
+    let half = (QUERY_UNPACK_LIMIT / 2u64 + 1u64).to_u32()
+    big_hdr.chunks[0].plain_len = half
+    big_hdr.chunks[1].plain_len = half
+    let (bhf, bhd) = close_frame_encode(.Bucket, blood_core.packed(big_hdr).view_of()) ?? fail NotFound {}
+    let bfl = (bhf.len() + (f0.len() - hl0.to_u64())).to_u32()
+    assert close_decode_bucket_header_with(bhf.view_of(), bhd, bhf.len().to_u32(), bfl, n.to_u32(), mut dsc, mut plain) is .None
 
     // Empty/non-empty CloseBucketRef bounds check.
     assert close_bucket_ref_in_bounds(close_empty_bucket_ref())
@@ -295,13 +345,18 @@ test "body_store: closed_with_link_lazy keeps clean buckets lazy, skips closed_f
             let first_lazy = lazy_idxs[0]
             let .Some(first_lb) = lazy2.units[first_lazy].lazy else { fail NotFound {} }
             let first_handle = first_lb.handle
-            // Quote-ref mismatch fails closed without clearing `lazy`.
+            // Quote-ref mismatch fails closed without clearing `lazy`; read-only store does not evict.
             let bad_q = lazy2.clone()
+            if std.mem.take(mut bad_q.body_store) is .Some(bs) {
+                bs.writable_key = .None
+                bad_q.body_store = .Some(move bs)
+            }
             if bad_q.units[first_lazy].lazy is .Some(lb) {
                 bad_q.units[first_lazy].lazy = .Some(LazyUnitBody { handle: lb.handle, quote_refs: [0u32] })
             }
             assert (try bad_q.materialize_units([first_lazy])) is .Err(BodyFault.Damaged)
             assert bad_q.units[first_lazy].is_lazy()
+            assert (try std.sys.Fs.lstat(mpath)).is_ok()
 
             lazy2.materialize_units([first_lazy, first_lazy])?
             assert !lazy2.units[first_lazy].is_lazy()
@@ -340,26 +395,44 @@ test "body_store: closed_with_link_lazy keeps clean buckets lazy, skips closed_f
             let .Some(rw_store) = rw_prog.body_store else { fail NotFound {} }
             let .Some(sb) = rw_store.buckets[cb] else { fail NotFound {} }
             let bpath = sb.path.clone()
+            // Storage faults propagate without evicting a writable manifest or clearing `lazy`.
+            let eio_res = provide { Fs.BstOpenEio(bpath.clone()) } {
+                try rw_prog.materialize_units([first_lazy])
+            }
+            assert eio_res is .Err(BodyFault.Storage)
+            assert rw_prog.units[first_lazy].is_lazy()
+            assert (try std.sys.Fs.lstat(mpath)).is_ok()
+
+            // Writable quote-ref mismatch evicts a matching manifest directly via `load_verified`.
+            let bad_rw = rw_prog.clone()
+            if bad_rw.units[first_lazy].lazy is .Some(lb) {
+                bad_rw.units[first_lazy].lazy = .Some(LazyUnitBody { handle: lb.handle, quote_refs: [0u32] })
+            }
+            assert (try bad_rw.materialize_units([first_lazy])) is .Err(BodyFault.Damaged)
+            assert bad_rw.units[first_lazy].is_lazy()
+            assert (try std.sys.Fs.lstat(mpath)).is_err()
+            assert close_write_manifest_atomic(mpath, m2)
+
             let braw = close_read_file(bpath) ?? fail NotFound {}
             let flip_at = cbref.hdr_len.to_u64() + CLOSE_FRAME_HEADER
             braw[flip_at] = braw[flip_at] ^ 0x80u8
             std.sys.Fs.write_atomic(bpath, braw.view_of())?
 
             assert (try ro_prog.materialize_units([first_lazy])) is .Err(BodyFault.Damaged)
-            ro_prog.invalidate_body_store_for([first_lazy])
+            assert ro_prog.units[first_lazy].is_lazy()
             assert (try std.sys.Fs.lstat(mpath)).is_ok()
 
             // Simulate a concurrent writer replacing bucket `cb` with a different digest.
             let newer = m2.clone()
             newer.buckets[cb].digest = blood_core.digest("bst.newer", b"x")
             assert close_write_manifest_atomic(mpath, newer)
-            rw_prog.invalidate_body_store_for([first_lazy])
+            assert (try rw_prog.materialize_units([first_lazy])) is .Err(BodyFault.Damaged)
             assert (try std.sys.Fs.lstat(mpath)).is_ok()
 
-            // Restore matching manifest: writable invalidation removes it so the next close rebuilds.
+            // Restore matching manifest: writable `load_verified` removes it so the next close rebuilds.
             assert close_write_manifest_atomic(mpath, m2)
             assert (try rw_prog.materialize_units([first_lazy])) is .Err(BodyFault.Damaged)
-            rw_prog.invalidate_body_store_for([first_lazy])
+            assert rw_prog.units[first_lazy].is_lazy()
             assert (try std.sys.Fs.lstat(mpath)).is_err()
         }
     }

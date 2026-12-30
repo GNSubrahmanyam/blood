@@ -434,7 +434,7 @@ pub struct FinalUnit {
     content_digest: blood.Hash = blood.Hash { a: 0, b: 0, c: 0, d: 0 }
     unit: blood.link.LinkUnit
     /// When `.Some`, `unit.unit` holds only `hash` (empty `body`/`strings`/`types`/`refs`) until
-    /// `ClosedBundle.materialize_units` or `CloseBodyStore.load_many` loads the chunk frame.
+    /// `ClosedBundle.materialize_units` or `CloseBodyStore.load_verified` loads the chunk frame.
     pub lazy: Option<LazyUnitBody> = .None
 }
 

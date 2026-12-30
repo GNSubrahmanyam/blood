@@ -82,6 +82,8 @@ pub enum EmitFault {
     SourceUnavailable { message: str }
     /// A deferred `UnitSource` was missing or disagreed with its committed digest.
     SourceDigestMismatch { message: str }
+    /// A lazy close-cache unit body was missing or damaged; callers may retry once with an eager close.
+    LazyBodyInvalid { message: str }
     /// `path` is what the failed call named (`from -> to` for a rename).
     Io { op: IoOp, code: i32, path: str }
 }

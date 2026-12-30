@@ -187,7 +187,7 @@ priv fn emit_scan_persist_rows(
 /// without cloning or staging a second copy.
 priv fn emit_scan_flags_saved(
     move held: Map<blood.Hash, CachedUnitScan>,
-    prog: blood.query.ClosedBundle,
+    mut prog: blood.query.ClosedBundle,
     const_by_hash: Map<blood.Hash, blood.link.UnitId>,
     collect_leaves: bool,
     emitter: compiler.UnitEmitterId,
@@ -197,12 +197,15 @@ priv fn emit_scan_flags_saved(
     objs_dir: str,
     path: str,
 ) -> ScanOutcome needs { std.os.Libc } fails { EmitFault } {
-    emit_scan_flags_saved_with(ScanLoadedTable { rows: move held, meta: Option.None }, prog, const_by_hash, collect_leaves, emitter, workers, mut cache, keep, objs_dir, path)?
+    emit_scan_flags_saved_with(ScanLoadedTable { rows: move held, meta: Option.None }, mut prog, const_by_hash, collect_leaves, emitter, workers, mut cache, keep, objs_dir, path)?
 }
 
+/// Shared saved-scan pipeline for both eager and lazy bundles. When `prog` carries a
+/// `CloseBodyStore`, materializes only scan misses before decoding and `RT_IR_CALLED_HOOKS` exports
+/// before target-dead seeding in [[emit_scan_merge]].
 priv fn emit_scan_flags_saved_with(
     move loaded: ScanLoadedTable,
-    prog: blood.query.ClosedBundle,
+    mut prog: blood.query.ClosedBundle,
     const_by_hash: Map<blood.Hash, blood.link.UnitId>,
     collect_leaves: bool,
     emitter: compiler.UnitEmitterId,
@@ -213,11 +216,38 @@ priv fn emit_scan_flags_saved_with(
     path: str,
 ) -> ScanOutcome needs { std.os.Libc } fails { EmitFault } {
     let prior_meta: Option<ScanLoadedMeta> = if keep { loaded.meta } else { Option.None }
-    let rs = emit_scan_rows(ScanLoadedTable { rows: move loaded.rows, meta: prior_meta }, prog, const_by_hash, collect_leaves, emitter, workers, cache)?
-    let prior = std.mem.replace<Option<ScanPriorDiff>>(mut rs.prior, Option.None)
-    if keep && rs.misses > 0u64 {
-        emit_scan_persist_rows(objs_dir, path, rs.rows, move prior)
+    let ScanProbe { rows, sigs, all_refs, all_refs_keys, misses, key_deps, prior, w_n } =
+        emit_scan_probe_rows(
+            ScanLoadedTable { rows: move loaded.rows, meta: prior_meta },
+            prog, const_by_hash, collect_leaves, emitter, workers, cache,
+        )?
+    let n = prog.units.len()
+    let n_misses = misses.len()
+    let lazy = prog.has_body_store()
+    if lazy && n_misses > 0u64 {
+        let miss_idxs: Vec<u64> = [m.idx for m in misses]
+        emit_materialize_bundle_indices(mut prog, miss_idxs.view_of())?
     }
+    emit_scan_decode_misses(prog, all_refs, key_deps, misses, collect_leaves, w_n, mut rows)?
+    if keep && n_misses > 0u64 {
+        emit_scan_persist_rows(objs_dir, path, rows, move prior)
+    }
+    if lazy {
+        // `TargetDeadWalk.seed_roots` reads `f.target_mask` for `RT_IR_CALLED_HOOKS` exports.
+        let hook_idxs: Vec<u64> = []
+        for i in 0..rows.len() {
+            if i < n && prog.units[i].is_lazy() &&
+                rows[i].target_reach.export_name is .Some(cname) &&
+                std_archive_is_rt_hook_name(cname)
+            {
+                hook_idxs.push(i)
+            }
+        }
+        if !hook_idxs.is_empty() {
+            emit_materialize_bundle_indices(mut prog, hook_idxs.view_of())?
+        }
+    }
+    let rs = ScanRows { rows, sigs, all_refs, all_refs_keys, hits: n - n_misses, misses: n_misses }
     emit_scan_merge(prog, collect_leaves, move rs, mut cache)?
 }
 
@@ -231,59 +261,6 @@ priv struct ScanRows {
     hits: u64
     misses: u64
     prior: Option<ScanPriorDiff> = Option.None
-}
-
-/// Like [[emit_scan_flags_saved_with]], materializing only scan-miss and `RT_IR_CALLED_HOOKS`
-/// lazy unit bodies from `prog`'s `CloseBodyStore` before decoding and target-dead seeding.
-priv fn emit_scan_flags_saved_lazy(
-    move loaded: ScanLoadedTable,
-    mut prog: blood.query.ClosedBundle,
-    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
-    collect_leaves: bool,
-    emitter: compiler.UnitEmitterId,
-    workers: u64,
-    mut cache: Map<blood.link.UnitId, ResolvedCallee>,
-    keep: bool,
-    objs_dir: str,
-    path: str,
-) -> ScanOutcome needs { std.os.Libc } fails { EmitFault } {
-    if !prog.has_body_store() {
-        return emit_scan_flags_saved_with(
-            move loaded, prog, const_by_hash, collect_leaves, emitter, workers, mut cache,
-            keep, objs_dir, path,
-        )?
-    }
-    let prior_meta: Option<ScanLoadedMeta> = if keep { loaded.meta } else { Option.None }
-    let ScanProbe { rows, sigs, all_refs, all_refs_keys, misses, key_deps, prior, w_n } =
-        emit_scan_probe_rows(
-            ScanLoadedTable { rows: move loaded.rows, meta: prior_meta },
-            prog, const_by_hash, collect_leaves, emitter, workers, cache,
-        )?
-    let n = prog.units.len()
-    let n_misses = misses.len()
-    if n_misses > 0u64 {
-        let miss_idxs: Vec<u64> = [m.idx for m in misses]
-        emit_materialize_bundle_indices(mut prog, miss_idxs.view_of())?
-    }
-    emit_scan_decode_misses(prog, all_refs, key_deps, misses, collect_leaves, w_n, mut rows)?
-    if keep && n_misses > 0u64 {
-        emit_scan_persist_rows(objs_dir, path, rows, move prior)
-    }
-    // `TargetDeadWalk.seed_roots` reads `f.target_mask` for `RT_IR_CALLED_HOOKS` exports.
-    let hook_idxs: Vec<u64> = []
-    for i in 0..rows.len() {
-        if i < n && prog.units[i].is_lazy() &&
-            rows[i].target_reach.export_name is .Some(cname) &&
-            std_archive_is_rt_hook_name(cname)
-        {
-            hook_idxs.push(i)
-        }
-    }
-    if !hook_idxs.is_empty() {
-        emit_materialize_bundle_indices(mut prog, hook_idxs.view_of())?
-    }
-    let rs = ScanRows { rows, sigs, all_refs, all_refs_keys, hits: n - n_misses, misses: n_misses }
-    emit_scan_merge(prog, collect_leaves, move rs, mut cache)?
 }
 
 priv struct ScanProbe {

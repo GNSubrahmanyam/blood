@@ -7,7 +7,7 @@
 /// `blood.Unit` bodies are coalesced up to `CLOSE_BODY_CHUNK_TARGET` (32 KiB uncompressed) and
 /// flushed at every group boundary: small units share zstd compression and one BLAKE3 trailer,
 /// `CloseBucketRef.digest` Merkle-covers every compressed and uncompressed byte with zero gaps or
-/// overlaps, `CloseBodyStore.load_many` reads and inflates only requested chunks once via
+/// overlaps, `CloseBodyStore.load_verified` reads and inflates only requested chunks once via
 /// `read_at`, and dirty-bucket delta rewrites copy unchanged 32-unit groups verbatim while staying
 /// byte-identical to a fresh encode.
 namespace blood.query;
@@ -56,11 +56,6 @@ pub struct LazyUnitBody {
     pub quote_refs: Vec<u32>
 }
 
-/// True when decoded `u`'s `QuoteDef` ref slots match `lb.quote_refs` identically.
-pub fn LazyUnitBody.matches_unit(lb: LazyUnitBody, u: blood.Unit) -> bool {
-    close_quote_refs_match(u.refs.view_of(), lb.quote_refs.view_of())
-}
-
 pub fn FinalUnit.is_lazy(fu: FinalUnit) -> bool {
     fu.lazy is .Some(_)
 }
@@ -105,43 +100,45 @@ pub fn ClosedBundle.take_body_store(mut p: ClosedBundle) -> Option<CloseBodyStor
     std.mem.take(mut p.body_store)
 }
 
-/// Materializes every still-lazy unit at `idxs` in one batched `CloseBodyStore.load_many` call,
-/// validating `quote_refs` against each decoded unit before replacing the stub. Leaves `p`'s
-/// remaining units lazy and performs no filesystem writes.
+/// Materializes every still-lazy unit at `idxs` in one batched `CloseBodyStore.load_verified` call,
+/// deduplicating repeated indices via `take` and restoring every taken `lazy` marker on failure.
+/// On `Missing`, `Damaged`, or a `quote_refs` mismatch, `load_verified` evicts a writable manifest
+/// if it still references the broken bucket; read-only stores never write.
 pub fn ClosedBundle.materialize_units(
     mut p: ClosedBundle, idxs: [u64],
 ) needs { std.sys.Fs } fails { BodyFault } {
     if idxs.is_empty() { return }
     let need: Vec<u64> = []
-    let refs: Vec<LazyBodyRef> = []
-    let seen = if idxs.len() > 1u64 { Set.with_capacity<u64>(idxs.len()) } else { Set.new<u64>() }
-    let dedup = idxs.len() > 1u64
+    let items: Vec<LazyUnitBody> = []
     let n = p.units.len()
     for idx in idxs {
-        if idx >= n { continue }
-        if p.units[idx].lazy is .Some(lb) {
-            if !dedup || seen.insert(idx) {
+        if idx < n {
+            if std.mem.take(mut p.units[idx].lazy) is .Some(lb) {
                 need.push(idx)
-                refs.push(lb.handle)
+                items.push(move lb)
             }
         }
     }
     if need.is_empty() { return }
-    let .Some(store) = p.body_store else { fail BodyFault.Damaged }
-    let loaded = store.load_many(refs.view_of())?
-    if loaded.len() != need.len() { fail BodyFault.Damaged }
-    for k in 0..need.len() {
-        let idx = need[k]
-        if p.units[idx].lazy is .Some(lb) && !lb.matches_unit(loaded[k]) {
-            fail BodyFault.Damaged
+    let res: Result<Vec<blood.Unit>, BodyFault> = match p.body_store {
+        .Some(store) => try store.load_verified(items.view_of())
+        .None => .Err(.Damaged)
+    }
+    let loaded = match move res {
+        .Ok(v) => move v
+        .Err(fault) => {
+            let k: u64 = 0u64
+            for lb in move items {
+                p.units[need[k]].lazy = .Some(move lb)
+                k += 1u64
+            }
+            fail fault
         }
     }
     let k: u64 = 0u64
     for u in move loaded {
-        let idx = need[k]
+        p.units[need[k]].unit.unit = move u
         k += 1u64
-        p.units[idx].unit.unit = move u
-        p.units[idx].lazy = .None
     }
 }
 
@@ -154,31 +151,6 @@ pub fn ClosedBundle.materialize_all(mut p: ClosedBundle) needs { std.sys.Fs } fa
     }
     if !idxs.is_empty() { p.materialize_units(idxs.view_of())? }
     p.body_store = .None
-}
-
-/// After `materialize_units(idxs)` fails with `Missing` or `Damaged`, removes the writable
-/// close-cache manifest if it still references a broken bucket among `idxs` (including a
-/// `quote_refs` mismatch) so the next build rebuilds cleanly instead of wedging.
-pub fn ClosedBundle.invalidate_body_store_for(
-    p: ClosedBundle, idxs: [u64],
-) needs { std.sys.Fs } {
-    let .Some(store) = p.body_store else { return }
-    if store.writable_key is .None { return }
-    let refs: Vec<LazyBodyRef> = []
-    let n = p.units.len()
-    for idx in idxs {
-        if idx < n && p.units[idx].lazy is .Some(lb) { refs.push(lb.handle) }
-    }
-    if refs.is_empty() { return }
-    if store.invalidate_if_broken(refs.view_of()) { return }
-    for idx in idxs {
-        if idx < n && p.units[idx].lazy is .Some(lb) {
-            if (try store.load_many([lb.handle])) is .Ok(got) && got.len() == 1u64 && !lb.matches_unit(got[0]) {
-                store.invalidate_bucket(lb.handle)
-                return
-            }
-        }
-    }
 }
 
 @derive(Copy)
@@ -292,7 +264,7 @@ priv fn close_invalidate_manifest(
                 if bi >= s.buckets.len() { continue }
                 let .Some(sb) = s.buckets[bi] else { continue }
                 if close_manifest_matches_store_bucket(m, bi, sb) &&
-                    (try s.load_many([r])) is .Err(.Missing | .Damaged)
+                    (try close_load_many(s, [r])) is .Err(.Missing | .Damaged)
                 {
                     break true
                 }
@@ -301,20 +273,6 @@ priv fn close_invalidate_manifest(
     }
     if !broken { return false }
     (try std.sys.Fs.remove(mpath)).is_ok()
-}
-
-/// Removes the writable close-cache manifest under `close-cache.lock` when it still references a
-/// bucket from `refs` that is missing or damaged on disk. Returns `true` if removed.
-pub fn CloseBodyStore.invalidate_if_broken(
-    s: CloseBodyStore, refs: [LazyBodyRef],
-) -> bool needs { std.sys.Fs } {
-    close_invalidate_manifest(s, .ProbeRefs, refs)
-}
-
-/// Removes the writable close-cache manifest under `close-cache.lock` when it still references
-/// `r`'s exact bucket digest (for example, after a post-load `quote_refs` mismatch).
-pub fn CloseBodyStore.invalidate_bucket(s: CloseBodyStore, r: LazyBodyRef) needs { std.sys.Fs } {
-    let _ = close_invalidate_manifest(s, .BucketMismatch { bucket: r.bucket }, [])
 }
 
 priv fn close_collect_quote_refs_into(urefs: [blood.UnitRef], mut out: Vec<u32>) -> bool {
@@ -395,16 +353,6 @@ priv fn close_reuse_group_matches(
         }
     }
     true
-}
-
-/// Convenience wrapper around `close_encode_bucket_with` with fresh scratch buffers and no reuse.
-priv fn close_encode_bucket(
-    units: [FinalUnit], idxs: [u64],
-) -> Option<(Vec<u8>, blood_core.ContentDigest, u32)> {
-    let raw: Vec<u8> = []
-    let bodies: Vec<u8> = []
-    let scratch = std.compress.zstd.CompressScratch.new()
-    close_encode_bucket_with(units, idxs, .None, mut raw, mut bodies, mut scratch)
 }
 
 /// Encodes one v14 `u-` bucket file from borrowed `units[idxs]`, reusing caller-owned `raw`,
@@ -518,6 +466,13 @@ priv fn close_encode_bucket_with(
         g_idx += 1u64
     }
     bind.Pack.pack(chunks, mut heads_raw.items)
+    if heads_raw.len() > QUERY_UNPACK_LIMIT { return .None }
+    let total_plain = heads_raw.len()
+    for ch in chunks {
+        let plen = ch.plain_len.to_u64()
+        if plen > QUERY_UNPACK_LIMIT - total_plain { return .None }
+        total_plain += plen
+    }
     let (hdr_frame, hdr_digest) = close_frame_encode_with(
         .Bucket, heads_raw.view_of(), mut scratch,
     ) ?? return .None
@@ -533,7 +488,8 @@ priv fn close_encode_bucket_with(
 
 /// Single verifier and decoder for a v14 `u-` bucket's leading `.Bucket` header frame. Validates
 /// `hdr_bytes.len() == hdr_len`, frame digest `expected`, `heads.len() == count`, strictly non-zero
-/// `content_digest`, strictly contiguous `.UnitBody` chunk frames summing to `file_len`, and
+/// `content_digest`, strictly contiguous `.UnitBody` chunk frames summing to `file_len`,
+/// aggregate plaintext (`hdr_plain + sum(plain_len)`) within `QUERY_UNPACK_LIMIT`, and
 /// strictly monotonic, gap-free coverage of every chunk's `plain_len` by `heads`.
 priv fn close_decode_bucket_header_with(
     hdr_bytes: [u8],
@@ -559,12 +515,14 @@ priv fn close_decode_bucket_header_with(
     }
     if hdr.chunks.is_empty() || hdr.chunks.len() > hdr.heads.len() { return .None }
     let cur = hl
+    let total_plain = hdr_plain_len
     for ch in hdr.chunks {
         let rlen = ch.raw_len.to_u64()
         let plen = ch.plain_len.to_u64()
-        if rlen < CLOSE_FRAME_MIN || plen == 0u64 || plen > QUERY_UNPACK_LIMIT || rlen > fl - cur {
+        if rlen < CLOSE_FRAME_MIN || plen == 0u64 || plen > QUERY_UNPACK_LIMIT - total_plain || rlen > fl - cur {
             return .None
         }
+        total_plain += plen
         cur += rlen
     }
     if cur != fl { return .None }
@@ -868,7 +826,7 @@ priv fn close_read_bucket_header_bytes(
 /// Loads, verifies, and unpacks every requested unit body in `refs` order. Opens each touched `u-`
 /// bucket file once, reads and inflates each requested `.UnitBody` chunk once in ascending chunk
 /// order via `read_at`, and deduplicates identical handles within the same call.
-pub fn CloseBodyStore.load_many(
+priv fn close_load_many(
     s: CloseBodyStore, refs: [LazyBodyRef],
 ) -> Vec<blood.Unit> needs { std.sys.Fs } fails { BodyFault } {
     if refs.is_empty() { return [] }
@@ -959,4 +917,32 @@ pub fn CloseBodyStore.load_many(
         out.push(move u)
     }
     out
+}
+
+/// Single checked batch loader for both `ClosedBundle` and emission: loads every requested body in
+/// `items` order, checks cardinality and `quote_refs` parity against each decoded `blood.Unit`, and
+/// on `Missing`, `Damaged`, or a `quote_refs` mismatch removes a writable close-cache manifest under
+/// `close-cache.lock` when it still references the broken bucket. `Storage` faults never evict.
+pub fn CloseBodyStore.load_verified(
+    s: CloseBodyStore, items: [LazyUnitBody],
+) -> Vec<blood.Unit> needs { std.sys.Fs } fails { BodyFault } {
+    if items.is_empty() { return [] }
+    let refs: Vec<LazyBodyRef> = [it.handle for it in items]
+    let loaded = match try close_load_many(s, refs.view_of()) {
+        .Ok(v) => move v
+        .Err(fault) => {
+            if fault is .Missing | .Damaged {
+                let _ = close_invalidate_manifest(s, .ProbeRefs, refs.view_of())
+            }
+            fail fault
+        }
+    }
+    if loaded.len() != items.len() { fail BodyFault.Damaged }
+    for k in 0..items.len() {
+        if !close_quote_refs_match(loaded[k].refs.view_of(), items[k].quote_refs.view_of()) {
+            let _ = close_invalidate_manifest(s, .BucketMismatch { bucket: items[k].handle.bucket }, [])
+            fail BodyFault.Damaged
+        }
+    }
+    loaded
 }
