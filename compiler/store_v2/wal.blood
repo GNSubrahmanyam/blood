@@ -41,10 +41,10 @@ pub struct Frame {
     start: u64
     end: u64
     directory: Vec<Block>
-    head: HeadId = .Default
-    log_gen: u64
-    std_genesis: Option<blood_core.SnapshotId> = .None
-    heads: Option<Locator> = .None
+    pub head: HeadId = .Default
+    pub log_gen: u64
+    pub std_genesis: Option<blood_core.SnapshotId> = .None
+    pub heads: Option<Locator> = .None
     added: Vec<blood_core.Snapshot>
 }
 
@@ -56,9 +56,9 @@ pub struct Anchor {
     journal: u64
     extent: u64
     checksum: blood_core.ContentDigest
-    log_gen: u64
-    std_genesis: Option<blood_core.SnapshotId>
-    heads: Option<Locator>
+    pub log_gen: u64
+    pub std_genesis: Option<blood_core.SnapshotId>
+    pub heads: Option<Locator>
 }
 
 @derive(Copy)
@@ -71,7 +71,7 @@ priv struct Segment { priv start: u64, priv directory: Vec<Block> }
 priv enum ReadBackKind { Absent, LazyPrefix, Sealed, Local }
 
 /// Linear cache of verified read-only descriptors for `objects` and the active
-/// backing pack (or lazy `generation == 0` `std_prefix`). Owns both descriptors
+/// backing pack (or lazy `log_gen == 0` `std_prefix`). Owns both descriptors
 /// directly so cloneable [[Session]] values never hold or alias open files.
 /// Close with [[Session.ReadScope.close]] under the same `std.sys.Fs` layer,
 /// and before calling `publish`, `compact`, or `reset_stale_backing` when an
@@ -96,6 +96,9 @@ pub struct Session {
     /// Durable fence for a non-`Default` `head`; always `.None` when `head is .Default`
     /// so `anchor.fence` remains the single source for `workspace/default`.
     priv head_fence: Option<blood_core.PublishFence> = .None
+    priv default_issued: u64 = 0
+    priv durable_issued: u64 = 0
+    priv tail_heads: Vec<TailHead> = []
     priv history_len: u64
     priv base: Option<Base>
     priv directory: Directory
@@ -223,7 +226,10 @@ pub fn Session.view(s: Session) -> view Store from { s } { s.store }
 pub fn Session.release_heap(mut s: Session) {
     release_pages(mut s.store)
     let owner_scope = s.owner().scope
-    s.store = empty_sentinel(s.anchor.fence.scope, owner_scope, owner_scope)
+    s.store = empty_sentinel([s.anchor.fence.scope, owner_scope])
+    s.default_issued = 0
+    s.durable_issued = 0
+    s.tail_heads = []
     s.history_len = s.store.versions.len()
     s.base = .None
     s.directory = Directory { pages: [] }
@@ -278,6 +284,7 @@ pub fn open_envelope<T: bind.Pack>(tag: str, bytes: [u8]) -> T fails { DiskFault
 priv const FRAME_DOMAIN: str = "blood.store_v2.wal-frame.v5"
 priv const HEAD_DOMAIN: str = "blood.store_v2.wal-head.v5"
 priv const BASE_HEADER_DOMAIN: str = "blood.store_v2.base-header.v2"
+priv const BASE_TICKET_DOMAIN: str = "blood.store_v2.base-ticket.v2"
 priv const HEAD_TABLE_DOMAIN: str = "blood.store_v2.head-table.v1"
 priv const HEAD_SCOPE_DOMAIN: str = "blood.store_v2.head-scope.v1"
 

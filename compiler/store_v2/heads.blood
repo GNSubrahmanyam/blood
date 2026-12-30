@@ -4,19 +4,37 @@ namespace blood.store_v2
 /// Logical publication head inside a single `store_v2` object pool and WAL.
 /// `Default` is `workspace/default` (anchored directly by `Anchor.fence`);
 /// `Pkg` is `pkg/<64hex>` and `TargetBuild` is `target/<64hex>/build`.
-@derive(Eq, Hash, bind.Pack, Copy)
+@derive(Eq, Ord, Hash, bind.Pack, Copy)
 pub enum HeadId {
     Default,
     Pkg(blood_core.ContentDigest),
     TargetBuild(blood_core.ContentDigest),
 }
 
-/// One non-`Default` head row inside a sorted, unique `HeadTable` envelope.
+/// One non-`Default` head row inside a unique `HeadTable` envelope sorted by `HeadId`'s `Ord`.
 @derive(Eq, bind.Pack)
 priv struct HeadEntry {
     priv id: HeadId
     priv snapshot: blood_core.Snapshot
     priv fence: blood_core.PublishFence
+    priv issued: u64
+}
+
+/// Replayed WAL-tail span for one non-`Default` head since the active `Base` (or genesis).
+@derive(Eq)
+priv struct TailHead {
+    priv id: HeadId
+    priv first_expected: blood_core.PublishFence
+    priv prior_std_genesis: Option<blood_core.SnapshotId>
+    priv latest: blood_core.PublishFence
+    priv latest_issued: u64
+}
+
+/// Allocator-watermark commitments sealed into a checkpoint `Base` header.
+priv struct BaseWatermark {
+    priv default_issued: u64
+    priv latest_image: blood_core.WorkspaceImage
+    priv latest_exact: blood_core.ContentDigest
 }
 
 /// Per-publication head metadata passed into `make_frame` and `finish_publication`.
@@ -47,30 +65,18 @@ priv fn default_publish_spec(prior: Option<Anchor>) -> PublishSpec {
     }
 }
 
-/// Publication-fence scope for `head` under `(writer, branch)`.
-/// `HeadId.Default` returns `branch_scope(writer, branch)` unchanged; named heads
-/// are domain-separated and variant-tagged so fences never collide across heads.
-priv fn head_scope(writer: u64, branch: str, head: HeadId) -> blood_core.ContentDigest {
-    head_scope_of(branch_scope(writer, branch), head)
-}
-
-priv fn head_kind_tag(id: HeadId) -> u8 {
-    match id {
-        .Default => 0u8
-        .Pkg(_) => 1u8
-        .TargetBuild(_) => 2u8
+priv fn default_base_watermark(store: Store, owner: Anchor) -> BaseWatermark {
+    BaseWatermark {
+        default_issued: store.issued,
+        latest_image: store.head().image,
+        latest_exact: owner.fence.exact,
     }
 }
 
-priv fn head_id_order(a: HeadId, b: HeadId) -> Ordering {
-    let ka = head_kind_tag(a)
-    let kb = head_kind_tag(b)
-    if ka != kb { return ka.cmp(kb) }
-    match (a, b) {
-        (.Default, .Default) => .Equal
-        (.Pkg(da), .Pkg(db)) => digest_order(da, db)
-        (.TargetBuild(da), .TargetBuild(db)) => digest_order(da, db)
-        _ => ka.cmp(kb)
+priv fn base_extent(b: Base) -> u64 {
+    match b.heads {
+        .Some(loc) => loc.at + loc.len
+        .None => b.tickets.at + b.tickets.len
     }
 }
 
@@ -92,12 +98,13 @@ priv fn validate_head_table(
     entries: [HeadEntry],
     default_scope: blood_core.ContentDigest,
     log_gen: u64,
+    max_issued: u64,
 ) fails { DiskFault } {
     if entries.len() == 0 { fail DiskFault.Corrupt }
     for i in 0..entries.len() {
         let e = entries[i]
         if e.id is .Default { fail DiskFault.Corrupt }
-        if i > 0 && !(head_id_order(entries[i - 1].id, e.id) is .Less) {
+        if i > 0 && !(entries[i - 1].id.cmp(e.id) is .Less) {
             fail DiskFault.Corrupt
         }
         if e.fence.head != e.snapshot.id() { fail DiskFault.Corrupt }
@@ -105,6 +112,39 @@ priv fn validate_head_table(
             fail DiskFault.Corrupt
         }
         if e.fence.scope != head_scope_of(default_scope, e.id) {
+            fail DiskFault.Corrupt
+        }
+        if e.issued > max_issued || e.fence.exact != store_exact(e.snapshot.image, e.issued) {
+            fail DiskFault.Corrupt
+        }
+    }
+}
+
+priv fn latest_head_entry(entries: [HeadEntry], log_gen: u64) -> HeadEntry fails { DiskFault } {
+    let found: Option<HeadEntry> = .None
+    for e in entries {
+        if e.fence.generation.value == log_gen {
+            if found is .Some(_) { fail DiskFault.Corrupt }
+            found = .Some(e.clone())
+        }
+    }
+    found ?? fail DiskFault.Corrupt
+}
+
+priv fn check_latest_head_commitment(
+    entries: [HeadEntry],
+    default_gen: u64,
+    log_gen: u64,
+    issued: u64,
+    want: Option<(blood_core.WorkspaceImage, blood_core.ContentDigest)>,
+) fails { DiskFault } {
+    if default_gen >= log_gen { return }
+    let top = latest_head_entry(entries, log_gen)?
+    if top.issued != issued || top.fence.exact != store_exact(top.snapshot.image, issued) {
+        fail DiskFault.Corrupt
+    }
+    if want is .Some((img, exact)) {
+        if top.snapshot.image != img || top.fence.exact != exact {
             fail DiskFault.Corrupt
         }
     }
@@ -123,47 +163,43 @@ priv fn read_head_table(
     extent: u64,
     default_scope: blood_core.ContentDigest,
     log_gen: u64,
+    max_issued: u64,
     mut reads: Reads,
 ) -> Vec<HeadEntry> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     if !head_table_locator_valid(loc, extent) { fail DiskFault.Corrupt }
     let raw = read_checked(fd, loc, mut reads)?
     let entries = decode_head_table(raw.view_of())?
-    validate_head_table(entries.view_of(), default_scope, log_gen)?
+    validate_head_table(entries.view_of(), default_scope, log_gen, max_issued)?
     entries
 }
 
 priv fn read_anchor_heads(
     fd: std.os.Fd,
     anchor: Anchor,
+    max_issued: u64,
     mut reads: Reads,
 ) -> Vec<HeadEntry> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let .Some(loc) = anchor.heads else { return [] }
-    read_head_table(fd, loc, anchor.extent, anchor.fence.scope, anchor.log_gen, mut reads)?
+    read_head_table(
+        fd, loc, anchor.extent, anchor.fence.scope, anchor.log_gen, max_issued, mut reads,
+    )?
 }
 
 priv fn load_anchor_heads(
     dir: str,
     anchor: Anchor,
+    max_issued: u64,
     mut reads: Reads,
 ) -> Vec<HeadEntry> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     if anchor.heads is .None { return [] }
     let fd = read_part(dir, anchor.format, "objects")?
     defer std.sys.close_quiet(move fd)
-    read_anchor_heads(fd, anchor, mut reads)?
+    read_anchor_heads(fd, anchor, max_issued, mut reads)?
 }
 
 priv fn find_head_index(entries: [HeadEntry], id: HeadId) -> (bool, u64) {
-    let lo = 0u64
-    let hi = entries.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        match head_id_order(entries[mid].id, id) {
-            .Less => lo = mid + 1
-            .Greater => hi = mid
-            .Equal => return (true, mid)
-        }
-    }
-    (false, lo)
+    let at = std.slice.partition_point(entries, |e: HeadEntry| -> bool { e.id.cmp(id) is .Less })
+    (at < entries.len() && entries[at].id == id, at)
 }
 
 priv fn find_head_entry(entries: [HeadEntry], id: HeadId) -> Option<HeadEntry> {
@@ -171,33 +207,219 @@ priv fn find_head_entry(entries: [HeadEntry], id: HeadId) -> Option<HeadEntry> {
     if found { .Some(entries[at].clone()) } else { .None }
 }
 
-priv fn upsert_head_entry(mut entries: Vec<HeadEntry>, move entry: HeadEntry) {
+priv fn upsert_head_entry(
+    mut entries: Vec<HeadEntry>,
+    move entry: HeadEntry,
+) fails { DiskFault } {
     let (found, at) = find_head_index(entries.view_of(), entry.id)
     if found {
         entries[at] = move entry
+    } else {
+        entries.insert(at, move entry) ?? fail DiskFault.Corrupt
+    }
+}
+
+priv fn find_tail_head_index(seen: [TailHead], id: HeadId) -> (bool, u64) {
+    let at = std.slice.partition_point(seen, |th: TailHead| -> bool { th.id.cmp(id) is .Less })
+    (at < seen.len() && seen[at].id == id, at)
+}
+
+priv fn track_tail_head(
+    mut seen: Vec<TailHead>,
+    head: HeadId,
+    expected: Option<blood_core.PublishFence>,
+    prior_std_genesis: Option<blood_core.SnapshotId>,
+    fence: blood_core.PublishFence,
+    issued: u64,
+) fails { DiskFault } {
+    if head is .Default { return }
+    let .Some(exp) = expected else { fail DiskFault.Corrupt }
+    let (found, at) = find_tail_head_index(seen.view_of(), head)
+    if found {
+        if exp != seen[at].latest || fence.generation.value <= seen[at].latest.generation.value {
+            fail DiskFault.Corrupt
+        }
+        seen[at].latest = fence
+        seen[at].latest_issued = issued
         return
     }
-    let prev = std.mem.take(mut entries)
-    let out = Vec.with_capacity<HeadEntry>(prev.len() + 1)
-    let i = 0u64
-    for row in move prev {
-        if i == at { out.push(entry.clone()) }
-        out.push(move row)
-        i += 1
+    let row = TailHead {
+        id: head, first_expected: exp, prior_std_genesis, latest: fence, latest_issued: issued,
     }
-    if at == i { out.push(move entry) }
-    entries = move out
+    seen.insert(at, move row) ?? fail DiskFault.Corrupt
+}
+
+priv fn absent_head_fence(
+    default_scope: blood_core.ContentDigest,
+    head: HeadId,
+    seed: blood_core.Snapshot,
+) -> blood_core.PublishFence {
+    blood_core.PublishFence {
+        scope: head_scope_of(default_scope, head),
+        head: seed.id(),
+        generation: blood_core.CheckoutGen { value: 0 },
+        exact: store_exact(seed.image, 0),
+    }
 }
 
 priv fn absent_head_matches(
-    anchor: Anchor,
+    default_scope: blood_core.ContentDigest,
+    std_genesis: Option<blood_core.SnapshotId>,
     head: HeadId,
     fence: blood_core.PublishFence,
 ) -> bool {
-    let want_head = anchor.std_genesis ?? genesis().id()
-    fence.generation.value == 0
-        && fence.head == want_head
-        && fence.scope == head_scope_of(anchor.fence.scope, head)
+    let want_head = std_genesis ?? genesis().id()
+    if fence.generation.value != 0 || fence.head != want_head { return false }
+    if fence.scope != head_scope_of(default_scope, head) { return false }
+    std_genesis is .Some(_) || fence.exact == store_exact(genesis().image, 0)
+}
+
+/// Build publication metadata for `head` against `prior`, recording `std_genesis`
+/// on the first mounted commit (`log_gen == 0` with `std_prefix`) and, for a
+/// non-`Default` head, checking `expected_head` against `entries`, upserting the
+/// new row, and returning its encoded `HeadTable` envelope bytes.
+priv fn prepare_publish_transition(
+    prior: Option<Anchor>,
+    store: Store,
+    head: HeadId,
+    expected_head: Option<blood_core.PublishFence>,
+    mut entries: Vec<HeadEntry>,
+    mismatch: DiskFault,
+) -> (PublishSpec, Vec<u8>) fails { DiskFault } {
+    let spec = default_publish_spec(prior)
+    if prior is .Some(old) && old.log_gen == 0 && store.pages.std_prefix is .Some(g) {
+        let base = g.directory.head.tree
+        let base_id = base.id()
+        spec.std_genesis = .Some(base_id)
+        if !store.versions.contains(base_id) { spec.std_snap = .Some(base) }
+    }
+    if head is .Default { return (spec, []) }
+    let .Some(old) = prior else { fail DiskFault.Corrupt }
+    let .Some(exp) = expected_head else { fail DiskFault.Corrupt }
+    match find_head_entry(entries.view_of(), head) {
+        .Some(cur) => if cur.fence != exp { fail mismatch }
+        .None => {
+            let seed = match old.std_genesis {
+                .Some(sg) => store.version(sg) ?? fail mismatch
+                .None => genesis()
+            }
+            if exp != absent_head_fence(old.fence.scope, head, seed) { fail mismatch }
+        }
+    }
+    upsert_head_entry(
+        mut entries,
+        HeadEntry {
+            id: head,
+            snapshot: store.head(),
+            fence: store.fence(),
+            issued: store.issued,
+        },
+    )?
+    let raw = head_table_bytes(entries.view_of())?
+    spec.head = head
+    spec.expected = .Some(exp)
+    (spec, raw)
+}
+
+/// Mirror a prepended `std_genesis` snapshot into `store.versions` at `history_len`
+/// so in-memory insertion order matches WAL replay after a first mounted commit.
+priv fn insert_std_genesis_version(
+    mut store: Store,
+    history_len: u64,
+    std_snap: blood_core.Snapshot,
+) {
+    let sg_id = std_snap.id()
+    if store.versions.contains(sg_id) { return }
+    let rows = store.history().to_vec()
+    let rebuilt: Map<blood_core.SnapshotId, blood_core.Snapshot> = []
+    for i in 0..history_len { rebuilt.insert(rows[i].id(), rows[i]) }
+    rebuilt.insert(sg_id, std_snap)
+    for i in history_len..rows.len() { rebuilt.insert(rows[i].id(), rows[i]) }
+    store.versions = move rebuilt
+}
+
+/// Load and verify the exact bijection between `anchor`'s live `HeadTable` and
+/// `base`'s `HeadTable` updated by the replayed WAL tail `tail_heads`.
+/// `std_seed` is the durable snapshot for `anchor.std_genesis` when present.
+priv fn reconcile_head_table(
+    fd: std.os.Fd,
+    base: Option<Base>,
+    anchor: Anchor,
+    durable_issued: u64,
+    tail_heads: [TailHead],
+    std_seed: Option<blood_core.Snapshot>,
+    mut reads: Reads,
+) -> Vec<HeadEntry> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let base_entries: Vec<HeadEntry> = match base {
+        .Some(b) => match b.heads {
+            .Some(loc) => {
+                let rows = read_head_table(
+                    fd, loc, base_extent(b), b.fence.scope, b.log_gen, b.issued, mut reads,
+                )?
+                check_latest_head_commitment(
+                    rows.view_of(), b.fence.generation.value, b.log_gen, b.issued,
+                    .Some((b.latest_image, b.latest_exact)),
+                )?
+                rows
+            }
+            .None => {
+                if b.fence.generation.value < b.log_gen { fail DiskFault.Corrupt }
+                []
+            }
+        }
+        .None => []
+    }
+    let same_as_base = match base {
+        .Some(b) => b.heads is .Some(_) && b.heads == anchor.heads
+            && b.fence.scope == anchor.fence.scope
+            && b.log_gen <= anchor.log_gen && b.issued <= durable_issued
+        .None => false
+    }
+    let live_entries = if same_as_base {
+        base_entries.clone()
+    } else {
+        read_anchor_heads(fd, anchor, durable_issued, mut reads)?
+    }
+    let created = 0u64
+    for th in tail_heads {
+        match find_head_entry(base_entries.view_of(), th.id) {
+            .Some(be) => if th.first_expected != be.fence { fail DiskFault.Corrupt }
+            .None => {
+                let seed = match th.prior_std_genesis {
+                    .Some(sg) => {
+                        let .Some(s) = std_seed else { fail DiskFault.Corrupt }
+                        if s.id() != sg { fail DiskFault.Corrupt }
+                        s
+                    }
+                    .None => genesis()
+                }
+                if th.first_expected != absent_head_fence(anchor.fence.scope, th.id, seed) {
+                    fail DiskFault.Corrupt
+                }
+                created += 1
+            }
+        }
+        let .Some(le) = find_head_entry(live_entries.view_of(), th.id) else {
+            fail DiskFault.Corrupt
+        }
+        if le.fence != th.latest || le.issued != th.latest_issued {
+            fail DiskFault.Corrupt
+        }
+    }
+    for be in base_entries.view_of() {
+        let (touched, _) = find_tail_head_index(tail_heads, be.id)
+        if touched { continue }
+        let .Some(le) = find_head_entry(live_entries.view_of(), be.id) else {
+            fail DiskFault.Corrupt
+        }
+        if le != be { fail DiskFault.Corrupt }
+    }
+    if live_entries.len() != base_entries.len() + created { fail DiskFault.Corrupt }
+    check_latest_head_commitment(
+        live_entries.view_of(), anchor.fence.generation.value, anchor.log_gen,
+        durable_issued, .None,
+    )?
+    live_entries
 }
 
 priv fn durable_snapshot_at(
@@ -205,10 +427,7 @@ priv fn durable_snapshot_at(
     history_len: u64,
     id: blood_core.SnapshotId,
 ) -> Option<blood_core.Snapshot> {
-    let .Some(snap) = store.version(id) else { return .None }
-    let history = store.history()
-    for i in history_len..history.len() {
-        if history[i].id() == id { return .None }
-    }
-    .Some(snap)
+    let .Some(idx) = store.versions.index_of_opt(id) else { return .None }
+    if idx >= history_len { return .None }
+    .Some(store.history()[idx])
 }

@@ -344,11 +344,24 @@ priv fn audit_session(
     admit_history_with(mut s, fd)?
     if s.history_len > s.store.versions.len() || s.history_len != s.durable_count { fail DiskFault.Corrupt }
     if std.sys.Fs.size(fd)? < s.anchor.extent { fail DiskFault.Corrupt }
-    if s.anchor.std_genesis is .Some(sg) {
-        if durable_snapshot_at(s.store, s.history_len, sg) is .None { fail DiskFault.Corrupt }
+    let std_seed: Option<blood_core.Snapshot> = match s.anchor.std_genesis {
+        .Some(sg) => {
+            let .Some(snap) = durable_snapshot_at(s.store, s.history_len, sg) else {
+                fail DiskFault.Corrupt
+            }
+            .Some(snap)
+        }
+        .None => .None
     }
-    if s.anchor.heads is .Some(_) {
-        let entries = read_anchor_heads(fd, s.anchor, mut s.reads)?
+    let base_has_heads = match s.base {
+        .Some(b) => b.heads is .Some(_)
+        .None => false
+    }
+    if s.anchor.heads is .Some(_) || base_has_heads || s.tail_heads.len() != 0 {
+        let entries = reconcile_head_table(
+            fd, s.base, s.anchor, s.durable_issued, s.tail_heads.view_of(),
+            std_seed, mut s.reads,
+        )?
         for e in entries {
             let id = e.snapshot.id()
             if durable_snapshot_at(s.store, s.history_len, id) != .Some(e.snapshot) {
@@ -554,25 +567,19 @@ priv fn read_records(
     raw
 }
 
-/// Recover the store tip at `dir`. `backing` supplies the running toolchain's immutable
-/// `backing.pack` / `genesis.k2` directory and verification mode when `dir` holds a digest-only
-/// `backing.seal` (never resolved from `dir` itself). Under `BackingVerify.Audit`, a published
-/// `backing.seal` store is audited in full while holding the shared `$dir/owner` lock.
+/// Recover the tip of `head` at `dir` (defaulting to `HeadId.Default`). `backing` supplies the
+/// running toolchain's immutable `backing.pack` / `genesis.k2` directory and verification mode
+/// when `dir` holds a digest-only `backing.seal` (never resolved from `dir` itself). Under
+/// `BackingVerify.Audit`, a published `backing.seal` store is audited in full while holding the
+/// shared `$dir/owner` lock. For `HeadId.Default`, reads no `HeadTable` except on that sealed
+/// `BackingVerify.Audit` path, which runs `audit_session` and reconciles the table. For an absent
+/// named head, returns a session at generation 0 seeded from `std_genesis` (when recorded) or
+/// `genesis()`, preserving the store-wide `issued` watermark so new `DefId`s never collide with
+/// other heads.
 pub fn recover_tip(
     dir: str,
     backing: StdBacking = blood.store_v2.StdBacking.empty(),
-) -> Session needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    recover_head_tip(dir, .Default, backing)?
-}
-
-/// Recover the tip of `head` at `dir`. For `HeadId.Default`, reads no `HeadTable`.
-/// For an absent named head, returns a session at generation 0 seeded from
-/// `std_genesis` (when recorded) or `genesis()`, preserving the store-wide `issued`
-/// watermark so new `DefId`s never collide with other heads.
-pub fn recover_head_tip(
-    dir: str,
-    head: HeadId,
-    backing: StdBacking = blood.store_v2.StdBacking.empty(),
+    head: HeadId = .Default,
 ) -> Session needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let lock = lock_owner(dir, .Shared, .None)?
     defer std.sys.close_quiet(move lock)
@@ -603,8 +610,11 @@ priv fn session_at(
     let inv = inventory(dir, anchor, fd, thin, mut ledger, mut reads, head)?
     let history_len = inv.store.versions.len()
     let sparse = thin && (inv.count > history_len || inv.base is .Some(_))
+    let durable_issued = inv.store.issued
     let session = Session {
         dir: dir.clone(), store: move inv.store, anchor, head, head_fence: inv.head_fence,
+        default_issued: inv.default_issued, durable_issued,
+        tail_heads: move inv.tail_heads,
         history_len, base: move inv.base, directory: Directory { pages: [] },
         frames: move inv.frames, durable_count: inv.count,
         std_backing_dir: normalize_std_backing_dir(std_backing_dir),

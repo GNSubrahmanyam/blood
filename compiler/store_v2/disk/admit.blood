@@ -21,7 +21,7 @@ pub fn SidecarMark.none() -> SidecarMark { SidecarMark {} }
 pub fn SidecarMark.is_active(m: SidecarMark) -> bool { m.state is .Active { .. } }
 
 /// Whether `s` can safely pair its lent image with a cursor-matched empty sidecar while workers
-/// read the lent image. Requires a published snapshot (`generation >= 1`, `durable_count > 1`,
+/// read the lent image. Requires a published snapshot (`log_gen >= 1`, `durable_count > 1`,
 /// non-empty `dir`), no uncommitted staged objects (`mark() == 0`), no mounted backing pack
 /// (`!mounted()`, covering both `std_prefix` and full `backing`), and an enabled `backing.idx`
 /// lookup path (preventing repeated full-pack scans and 2x RAM duplication).
@@ -34,12 +34,17 @@ pub fn Session.can_sidecar(s: Session) -> bool {
         && !s.backing_index_disabled
 }
 
-priv fn empty_sentinel(a: blood_core.ContentDigest, b: blood_core.ContentDigest, c: blood_core.ContentDigest) -> Store {
-    for w in 0u64..4u64 {
+priv fn scope_in(avoid: [blood_core.ContentDigest], scope: blood_core.ContentDigest) -> bool {
+    for a in avoid { if a == scope { return true } }
+    false
+}
+
+priv fn empty_sentinel(avoid: [blood_core.ContentDigest]) -> Store {
+    for w in 0u64..avoid.len() + 1u64 {
         let s = Store.new(w, "")
-        if s.scope != a && s.scope != b && s.scope != c { return move s }
+        if !scope_in(avoid, s.scope) { return move s }
     }
-    Store.new(4u64, "")
+    Store.new(avoid.len() + 1u64, "")
 }
 
 /// Swap `s`'s `Store` out for lending to read-only workers, installing a cursor-matched
@@ -52,7 +57,7 @@ priv fn empty_sentinel(a: blood_core.ContentDigest, b: blood_core.ContentDigest,
 pub fn Session.lend_sidecar(mut s: Session) -> (Store, SidecarMark) {
     let fence = s.store.fence()
     if !s.can_sidecar() {
-        let sentinel = empty_sentinel(fence.scope, s.anchor.fence.scope, s.owner().scope)
+        let sentinel = empty_sentinel([fence.scope, s.anchor.fence.scope, s.owner().scope])
         let image = s.swap_view(move sentinel)
         return (move image, SidecarMark.none())
     }
@@ -118,18 +123,9 @@ pub fn Session.abort_sidecar(mut s: Session, mark: SidecarMark, lent_scope: bloo
     let owner_scope = s.owner().scope
     s.store = Store.new(0, "")
     s.release_heap()
-    if s.store.scope == cur_scope || s.store.scope == lent_scope
-        || s.store.scope == anchor_scope || s.store.scope == owner_scope
-    {
-        for w in 0u64..5u64 {
-            let cand = Store.new(w, "")
-            if cand.scope != cur_scope && cand.scope != lent_scope
-                && cand.scope != anchor_scope && cand.scope != owner_scope
-            {
-                s.store = move cand
-                break
-            }
-        }
+    let avoid = [cur_scope, lent_scope, anchor_scope, owner_scope]
+    if scope_in(avoid, s.store.scope) {
+        s.store = empty_sentinel(avoid)
         s.history_len = s.store.versions.len()
     }
 }
@@ -1515,21 +1511,37 @@ pub fn Session.admit_image(mut s: Session) -> bool needs { std.sys.Fs } {
 pub fn Session.current_on_disk(
     s: Session,
 ) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    let a = disk_anchor(s.dir)?
     let want = s.owner()
+    let a = disk_anchor(s.dir)?
     if s.head is .Default { return a.fence == want }
-    if a.fence.scope == s.anchor.fence.scope
-        && a.std_genesis == s.anchor.std_genesis
-        && heads_same_content(a.heads, s.anchor.heads)
-    {
-        return true
+    for attempt in 0u64..3u64 {
+        if a.fence.scope == s.anchor.fence.scope
+            && a.std_genesis == s.anchor.std_genesis
+            && heads_same_content(a.heads, s.anchor.heads)
+        {
+            return true
+        }
+        let reads = Reads {}
+        let loaded: Result<Vec<HeadEntry>, ()> = try {
+            .Ok(load_anchor_heads(s.dir, a, std.u64.MAX, mut reads)?)
+        } catch {
+            DiskFault.Superseded => .Err(())
+            err => fail err
+        }
+        match loaded {
+            .Ok(entries) => return match find_head_entry(entries.view_of(), s.head) {
+                .Some(e) => e.fence == want
+                .None => absent_head_matches(a.fence.scope, a.std_genesis, s.head, want)
+            }
+            .Err(()) => {
+                if attempt == 2u64 { fail DiskFault.Superseded }
+                let next = disk_anchor(s.dir)?
+                if next.format == a.format { fail DiskFault.Superseded }
+                a = next
+            }
+        }
     }
-    let reads = Reads {}
-    let entries = load_anchor_heads(s.dir, a, mut reads)?
-    match find_head_entry(entries.view_of(), s.head) {
-        .Some(e) => e.fence == want
-        .None => absent_head_matches(a, s.head, want)
-    }
+    fail DiskFault.Superseded
 }
 
 /// Owned across the next admission. None means the pinned source actually

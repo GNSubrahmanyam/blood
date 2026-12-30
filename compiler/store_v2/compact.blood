@@ -192,6 +192,7 @@ priv fn scratch_capacity(size: u64) -> u64 {
 priv fn stream_replacement(
     store: Store,
     owner: Anchor,
+    watermark: BaseWatermark,
     ledger: std.bytes.Bytes,
     head_table_raw: [u8],
     fd: std.os.Fd,
@@ -215,7 +216,9 @@ priv fn stream_replacement(
     cuts.edge()?
     let base = Base {
         format, serial: owner.serial, fence: owner.fence, writer: store.writer,
-        issued: store.issued, count: rows.len(), tip: store.head(),
+        issued: store.issued, default_issued: watermark.default_issued,
+        latest_image: watermark.latest_image, latest_exact: watermark.latest_exact,
+        count: rows.len(), tip: store.head(),
         last: rows[rows.len() - 1], objects, history, tickets,
         log_gen: owner.log_gen, std_genesis: owner.std_genesis, heads,
     }
@@ -269,9 +272,13 @@ priv fn stage_checkpoint(
     } else {
         audit_session(mut live, .SharedHeld, .SealedIndex)?
     }
-    let head_entries = load_anchor_heads(s.dir, prior, mut live.reads)?
+    // `audit_session` above already reconciled `prior`'s live `HeadTable` against
+    // `live.base` and `live.tail_heads` before any replacement pack is written.
+    let head_entries = load_anchor_heads(s.dir, prior, live.durable_issued, mut live.reads)?
     let head_table_raw: Vec<u8> = []
     let owner = prior
+    let default_issued = live.default_issued
+    let extra_std = 0u64
     if publish {
         if prior.log_gen == 0 && s.store.pages.std_prefix is .Some(g) {
             match s.store.pages.std_raw {
@@ -283,31 +290,24 @@ priv fn stage_checkpoint(
             }
         }
         let (directory, obj_size) = count_objects(s.store.pages, prior.extent)?
-        let (total_size, spec) = if s.head is .Default {
-            (obj_size, default_publish_spec(.Some(prior)))
-        } else {
-            let expected = s.owner()
-            match find_head_entry(head_entries.view_of(), s.head) {
-                .Some(cur) => if cur.fence != expected { fail DiskFault.Corrupt }
-                .None => if !absent_head_matches(prior, s.head, expected) { fail DiskFault.Corrupt }
-            }
-            upsert_head_entry(
-                mut head_entries,
-                HeadEntry { id: s.head, snapshot: s.store.head(), fence: s.store.fence() },
-            )
-            head_table_raw = head_table_bytes(head_entries.view_of())?
+        let expected_head: Option<blood_core.PublishFence> =
+            if s.head is .Default { .None } else { .Some(s.owner()) }
+        let (spec, raw_table) = prepare_publish_transition(
+            .Some(prior), s.store, s.head, expected_head, mut head_entries, .Corrupt,
+        )?
+        if spec.std_snap is .Some(_) { extra_std = 1 }
+        head_table_raw = move raw_table
+        let total_size = if head_table_raw.len() > 0 {
             let ht_at = prior.extent + obj_size
             if head_table_raw.len() > std.sys.MAX_FILE_LEN - ht_at { fail DiskFault.Limit }
-            let loc = Locator {
+            spec.heads = .Some(Locator {
                 address: blood_core.blob_id(head_table_raw.view_of()),
                 at: ht_at,
                 len: head_table_raw.len(),
-            }
-            let ps = PublishSpec {
-                head: s.head, expected: .Some(expected),
-                std_genesis: prior.std_genesis, std_snap: .None, heads: .Some(loc),
-            }
-            (obj_size + head_table_raw.len(), ps)
+            })
+            obj_size + head_table_raw.len()
+        } else {
+            obj_size
         }
         let batch = finish_publication(
             s.store, .Some(prior), s.history_len, prior.journal,
@@ -315,6 +315,7 @@ priv fn stage_checkpoint(
         )?
         owner = replay(mut live.store, batch.frame, .Some(prior), batch.raw, batch.next.journal)?
         if owner != batch.next { fail DiskFault.Corrupt }
+        if s.head is .Default { default_issued = batch.frame.issued }
         record_ticket(mut ledger, prior, owner)
         for h in s.store.pages.staged() {
             let raw = s.store.pages.bytes(h) ?? fail DiskFault.Corrupt
@@ -336,7 +337,11 @@ priv fn stage_checkpoint(
                 }
             }
             .None => {
-                if publish || !absent_head_matches(prior, s.head, s.view().fence())
+                let seed = match prior.std_genesis {
+                    .Some(sg) => live.store.version(sg) ?? fail DiskFault.Corrupt
+                    .None => genesis()
+                }
+                if publish || s.view().fence() != absent_head_fence(prior.fence.scope, s.head, seed)
                     || s.view().fence() != s.owner()
                 {
                     fail DiskFault.Corrupt
@@ -344,13 +349,30 @@ priv fn stage_checkpoint(
             }
         }
     }
-    if live.store.history().len() != session_revision_count(s) { fail DiskFault.Corrupt }
+    if live.store.history().len() != session_revision_count(s) + extra_std {
+        fail DiskFault.Corrupt
+    }
     if head_entries.len() > 0 && head_table_raw.len() == 0 {
         head_table_raw = head_table_bytes(head_entries.view_of())?
     }
+    let watermark = if owner.fence.generation.value == owner.log_gen {
+        BaseWatermark {
+            default_issued,
+            latest_image: live.store.head().image,
+            latest_exact: owner.fence.exact,
+        }
+    } else {
+        let top = latest_head_entry(head_entries.view_of(), owner.log_gen)?
+        if top.issued != live.store.issued { fail DiskFault.Corrupt }
+        BaseWatermark {
+            default_issued,
+            latest_image: top.snapshot.image,
+            latest_exact: top.fence.exact,
+        }
+    }
     if ledger.len() > MAX_OBJECT { fail DiskFault.Limit }
     write_staged_replacement(
-        s.dir, live.store, owner, ledger, head_table_raw.view_of(), format, mut cuts,
+        s.dir, live.store, owner, watermark, ledger, head_table_raw.view_of(), format, mut cuts,
     )?
 }
 
@@ -361,6 +383,7 @@ priv fn write_staged_replacement(
     dir: str,
     store: Store,
     owner: Anchor,
+    watermark: BaseWatermark,
     ledger: std.bytes.Bytes,
     head_table_raw: [u8],
     format: u64,
@@ -371,7 +394,9 @@ priv fn write_staged_replacement(
     let (meta, peak_buf) = {
         errdefer std.sys.close_quiet(move fd)
         cuts.edge()?
-        let out = stream_replacement(store, owner, ledger, head_table_raw, fd, mut cuts)?
+        let out = stream_replacement(
+            store, owner, watermark, ledger, head_table_raw, fd, mut cuts,
+        )?
         std.sys.Fs.sync(fd, cuts.mode)?
         cuts.edge()?
         out
