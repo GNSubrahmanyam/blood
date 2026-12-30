@@ -213,6 +213,86 @@ priv struct ParentCache {
     child_ay: f32 = 0.0
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn is_scroll_container(k: ui.engine.Kind) -> bool {
+    k is ui.engine.Kind.Scroll | ui.engine.Kind.List { at: _ }
+}
+
+/// Returns the `steps`-th (1-based) strict ancestor of `start` that is an explicit
+/// non-`Scroll`/non-`List` `clip_children` container, or the highest visited node if fewer exist.
+@budget(max_heap_allocs: 0)
+priv fn ancestor_clip_at(decl: ui.engine.Decl, start: u32, steps: u64) -> u64 {
+    let rem = steps
+    let prev = start.to_u64()
+    let cur = decl.parent[prev]
+    while cur != ui.NO_NODE {
+        let px = cur.to_u64()
+        if px >= prev { break }
+        if !is_scroll_container(decl.kind[px]) && decl.clips_children(px) {
+            rem -= 1u64
+            if rem == 0u64 { return px }
+        }
+        prev = px
+        cur = decl.parent[px]
+    }
+    prev
+}
+
+/// Accumulates explicit non-`Scroll`/non-`List` ancestor clips for a declared overlay root at
+/// `i`, matching `commit`'s top-down `clip_rounded_to` order while escaping enclosing scroll
+/// viewports. Stops early at an unclipped ancestor or an enclosing declared overlay root, whose
+/// `shown.clip` has already escaped scroll ancestors above it.
+@budget(max_heap_allocs: 0)
+priv fn overlay_escape_clip(
+    decl: ui.engine.Decl,
+    shown: ui.engine.Shown,
+    i: u64,
+    fallback: ui.Rect,
+    fallback_r: [f32; 4],
+) -> (ui.Rect, [f32; 4]) {
+    let chain: [u32; 32] = [0u32; 32]
+    let count: u64 = 0u64
+    let saw_scroll = false
+    let clip = ui.Rect.zero()
+    let radii: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let cur = decl.parent[i]
+    let prev = i
+    while cur != ui.NO_NODE {
+        let px = cur.to_u64()
+        if px >= prev { break }
+        if is_scroll_container(decl.kind[px]) {
+            saw_scroll = true
+        } else if decl.clips_children(px) {
+            if count < PARENT_CACHE_CAP { chain[count] = cur }
+            count += 1u64
+        }
+        if is_no_clip(shown.clip[px]) { break }
+        if decl.is_overlay(px) {
+            clip = shown.clip[px]
+            radii = shown.clip_radii_at(px)
+            break
+        }
+        prev = px
+        cur = decl.parent[px]
+    }
+    if !saw_scroll { return (fallback, fallback_r) }
+    let k = count
+    while k > 0u64 {
+        k -= 1u64
+        let px = if k < PARENT_CACHE_CAP {
+            chain[k].to_u64()
+        } else {
+            ancestor_clip_at(decl, chain[PARENT_CACHE_CAP - 1u64], k - PARENT_CACHE_CAP + 1u64)
+        }
+        let (inner, own_r) = inner_clip_box(shown.style[px], shown.presented[px])
+        let (nc, nr) = clip_rounded_to(clip, radii, inner, own_r)
+        clip = nc
+        radii = nr
+    }
+    (clip, radii)
+}
+
 @budget(max_heap_allocs: 0)
 priv fn resolve_fade_backdrop(decl: ui.engine.Decl, shown: ui.engine.Shown, i: u64, is_btn: bool) -> (bool, f32) {
     let n = shown.style.len()
@@ -475,7 +555,9 @@ priv fn yields_to_rotation(picks: RotationPicks, from: u64, to: u64, card_count:
 /// Projection, accessibility and native encoding only borrow the sealed result.
 /// What this frame shows at its present time `t_ns`. Reads `decl`, `laid`, `eph` and
 /// `prev`; writes `shown` and the tracks. Propagates parent `(dx, dy, alpha)` and `clip`
-/// rigidly in one pre-order pass. Only a message's new layout animates; a viewport change never does.
+/// rigidly in one pre-order pass; declared overlay roots escape enclosing `Scroll`/`List` clips
+/// while preserving explicit `clip_children` ancestors. Only a message's new layout animates; a
+/// viewport change never does.
 /// `Rebuild` callers clear `Kind.List` residuals first to match residual-baked `prev.laid`.
 @budget(max_heap_allocs: 0)
 pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemera, prev: ui.engine.Shown, mut motion: ui.engine.Tracks, kind: ui.engine.FrameKind, t_ns: u64, mut shown: ui.engine.Shown) {
@@ -793,6 +875,11 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
         shown.scales.push(total)
         shown.scales_y.push(total_y)
         shown.presented.push(r)
+        if any_overlay && p_node != ui.NO_NODE && !is_no_clip(p_clip) && decl.is_overlay(i) {
+            let (ov_clip, ov_radii) = overlay_escape_clip(decl, shown, i, p_clip, p_clip_radii)
+            p_clip = ov_clip
+            p_clip_radii = ov_radii
+        }
         shown.clip.push(p_clip)
         shown.clip_radii.push(p_clip_radii)
         let op = shown.style[i].opacity
@@ -1258,8 +1345,9 @@ priv fn backdrop_viewport(s: Shown) -> ui.Rect {
     }
 }
 
-/// Cached `backdrop_frame` for a subtree `[from, until)` whose root `from` is the highest ancestor
-/// with an off-viewport `Shown.clip` (monotone under `commit`).
+/// Cached `backdrop_frame` for a non-overlay subtree `[from, until)` whose root `from` is the
+/// highest ancestor with an off-viewport `Shown.clip` (monotone under `commit` except where a
+/// declared overlay root escapes enclosing `Scroll`/`List` clips).
 @derive(Copy)
 priv struct FrameSpan {
     priv from: u64 = 0
@@ -1268,14 +1356,22 @@ priv struct FrameSpan {
 }
 
 /// Nearest enclosing clip of node `i` that intersects `vp`, or `vp` when none does.
-/// Reuses `cache` across preorder walks so nested off-viewport subtrees take O(N) amortized steps.
+/// Reuses `cache` across preorder walks for non-overlay nodes so nested off-viewport subtrees
+/// take O(N) amortized steps; overlay nodes bypass `cache` and skip escaped scroll clips.
 priv fn backdrop_frame(d: Decl, s: Shown, i: u64, vp: ui.Rect, mut cache: FrameSpan) -> ui.Rect {
-    if i >= cache.from && i < cache.until { return cache.frame }
+    let is_ov = i < s.style.len() && s.style[i].overlay
+    if !is_ov && i >= cache.from && i < cache.until { return cache.frame }
     let cur = i
     let top = std.u64.MAX
     let frame = vp
+    let escaped = false
     while cur < d.parent.len() && cur < s.clip.len() {
-        let clip = s.clip[cur]
+        let raw = s.clip[cur]
+        let clip = if escaped && !is_no_clip(raw) && cur < d.len() && cur < s.live_row_len() {
+            overlay_escape_clip(d, s, cur, raw, [0.0, 0.0, 0.0, 0.0]).0
+        } else {
+            raw
+        }
         if is_no_clip(clip) { break }
         let vc = clip_to(vp, clip)
         if vc.w > 0.0 && vc.h > 0.0 {
@@ -1283,11 +1379,12 @@ priv fn backdrop_frame(d: Decl, s: Shown, i: u64, vp: ui.Rect, mut cache: FrameS
             break
         }
         top = cur
+        if is_ov && d.has_overlay && cur < d.len() && d.is_overlay(cur) { escaped = true }
         let p = d.parent[cur]
         if p == ui.NO_NODE || p.to_u64() >= cur { break }
         cur = p.to_u64()
     }
-    if top < d.end.len() {
+    if !is_ov && top < d.end.len() {
         cache = FrameSpan { from: top, until: d.end[top].to_u64(), frame }
     }
     frame
