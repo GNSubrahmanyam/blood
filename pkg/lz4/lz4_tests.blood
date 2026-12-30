@@ -353,3 +353,58 @@ test "strict block prefixes and single-bit mutations agree with the scalar decod
         }
     }
 }
+
+@budget(max_heap_allocs: 1, runtime: true)
+priv fn one_shot_small(src: [u8]) -> Vec<u8> fails { Error } {
+    compress_block(src)?
+}
+
+@budget(max_heap_allocs: 2, runtime: true)
+priv fn one_shot_large(src: [u8]) -> Vec<u8> fails { Error } {
+    compress_block(src)?
+}
+
+@budget(max_heap_allocs: 1, runtime: true)
+priv fn one_shot_dict_small(src: [u8], dict: [u8]) -> Vec<u8> fails { Error } {
+    compress_block_with_dict(src, dict)?
+}
+
+@budget(max_heap_allocs: 2, runtime: true)
+priv fn one_shot_dict_large(src: [u8], dict: [u8]) -> Vec<u8> fails { Error } {
+    compress_block_with_dict(src, dict)?
+}
+
+priv fn assert_matches_into(
+    src: [u8], dict: [u8], got: [u8], mut sc: CompressScratch,
+) needs { std.test.Asserts } fails { Error } {
+    let want: Vec<u8> = []
+    let wrote = if dict.is_empty() {
+        compress_block_into(src, mut sc, mut want)?
+    } else {
+        compress_block_with_dict_into(src, dict, mut sc, mut want)?
+    }
+    assert wrote == got.len()
+    assert std.bytes.eq(got, want)
+}
+
+test "one-shot compress_block avoids scratch tmp and matches compress_block_into" {
+    let sc = CompressScratch.new()
+    let text = sample_text(4096)
+    let noise = std.rand.stream_bytes(77, 4096)
+    assert_matches_into(b"", b"", one_shot_small(b"")?, mut sc)?
+    assert_matches_into(text.view_of()[..31], b"", one_shot_small(text.view_of()[..31])?, mut sc)?
+    assert_matches_into(text, b"", one_shot_large(text)?, mut sc)?
+    assert_matches_into(noise, b"", one_shot_large(noise)?, mut sc)?
+}
+
+test "one-shot compress_block_with_dict avoids scratch tmp and matches into" {
+    let sc = CompressScratch.new()
+    let dict = sample_text(256)
+    let text = sample_text(4096)
+    let noise = std.rand.stream_bytes(78, 4096)
+    assert_matches_into(b"", dict, one_shot_dict_small(b"", dict)?, mut sc)?
+    let tiny = text.view_of()[..12]
+    assert_matches_into(tiny, dict, one_shot_dict_small(tiny, dict)?, mut sc)?
+    assert_matches_into(text, dict, one_shot_dict_large(text, dict)?, mut sc)?
+    assert_matches_into(noise, dict, one_shot_dict_large(noise, dict)?, mut sc)?
+}
