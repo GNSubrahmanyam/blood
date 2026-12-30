@@ -1,0 +1,53 @@
+// Migration rules for v0.0.29 (schema_version 1).
+//
+// Struct-field additions and behavioral changes are recorded as type-keyed
+// `.Note` entries because fields are not top-level items.
+//
+// - Compatible signature changes (no caller edits needed; kept out of `.Note` to
+//   avoid noisy rewrite output; function-value arity changed for each function
+//   gaining a new trailing defaulted parameter): `arrow.FbTable.get_str`,
+//   `arrow.Field.new`, `arrow.FileReader.new`, `arrow.FileWriter.new`,
+//   `arrow.RecordBatch.new`, `arrow.Schema.new`, `arrow.StreamReader.new`,
+//   `arrow.StreamWriter.new`, `arrow.decode_schema_fb`,
+//   `arrow.parse_encapsulated_message`, `arrow.read_file`, `arrow.read_stream`,
+//   `arrow.write_file`, `arrow.write_schema_message`, and `arrow.write_stream`.
+
+Migration {
+    schema_version: 1
+    to: "0.0.29"
+    rules: [
+        .Note { symbol: "arrow.Array.from_f64_options", message: "removed; call Array.from_options<f64>(xs) (or omit <f64> when element type is already fixed)", origin: .Blood }
+        .Note { symbol: "arrow.Array.from_f64s", message: "removed; call Array.from_slice<f64>(xs) (or omit <f64> when element type is already fixed)", origin: .Blood }
+        .Note { symbol: "arrow.Array.from_i32s", message: "removed; call Array.from_slice<i32>(xs) (or omit <i32> when element type is already fixed)", origin: .Blood }
+        .Note { symbol: "arrow.Array.from_i64_options", message: "removed; call Array.from_options<i64>(xs) (or omit <i64> when element type is already fixed)", origin: .Blood }
+        .Note { symbol: "arrow.Array.from_i64s", message: "removed; call Array.from_slice<i64>(xs) (or omit <i64> when element type is already fixed)", origin: .Blood }
+        .Note { symbol: "arrow.Array.from_u8s", message: "removed; call Array.from_slice<u8>(xs) (or omit <u8> when element type is already fixed)", origin: .Blood }
+        .Note { symbol: "arrow.DEFAULT_MAX_DECOMPRESSED_BYTES", message: "now private; rely on the IpcReadOptions.max_decompressed_bytes default (268_435_456, 256 MiB) or read IpcReadOptions {}.max_decompressed_bytes", origin: .Blood }
+        .Note { symbol: "arrow.DEFAULT_MAX_MESSAGE_BYTES", message: "now private; rely on the IpcReadOptions.max_message_bytes default (67_108_864, 64 MiB) or read IpcReadOptions {}.max_message_bytes", origin: .Blood }
+        .Note { symbol: "arrow.FbTable.get_str_bounded", message: "removed; call FbTable.get_str(t, voff, .Some(max_len)) (default .None means unbounded; .Some(0) allows only empty strings)", origin: .Blood }
+        .Note { symbol: "arrow.Field.new_dict", message: "removed; call Field.new(name, move data_type, nullable, .Some(dict_id))", origin: .Blood }
+        .Rename { from: "arrow.FileReader.with_options", to: "arrow.FileReader.new", origin: .Blood }
+        .Rename { from: "arrow.FileWriter.with_options", to: "arrow.FileWriter.new", origin: .Blood }
+        .Note { symbol: "arrow.IpcWriteOptions", message: "alignment changed from u64 (silently coercing non-64 values to 8) to IpcAlignment (.Align8 or .Align64, default .Align8)", origin: .Blood }
+        .Rename { from: "arrow.NullBuffer.from_buffer", to: "arrow.NullBuffer.from_parts", origin: .Blood }
+        .Note { symbol: "arrow.NullBuffer.from_parts", message: "null_count changed from u64 to Option<u64> = .None; wrap explicit expected counts in .Some(n) (omit to compute from the bitmap)", origin: .Blood }
+        .Note { symbol: "arrow.NullView.from_parts", message: "null_count changed from u64 to Option<u64> = .None; wrap explicit expected counts in .Some(n) (omit to compute from the bitmap)", origin: .Blood }
+        .Rename { from: "arrow.NullView.from_slice", to: "arrow.NullView.from_parts", origin: .Blood }
+        .Note { symbol: "arrow.RecordBatch.with_row_count", message: "removed; call RecordBatch.new(move schema, move columns, .Some(num_rows))", origin: .Blood }
+        .Rename { from: "arrow.Schema.with_metadata", to: "arrow.Schema.new", origin: .Blood }
+        .Rename { from: "arrow.StreamReader.with_options", to: "arrow.StreamReader.new", origin: .Blood }
+        .Rename { from: "arrow.StreamWriter.with_options", to: "arrow.StreamWriter.new", origin: .Blood }
+        .Note { symbol: "arrow.apply_dictionary_batch_ipc", message: "options moved to trailing defaulted slot: (schema, db_tbl, body, mut scratch, mut dicts, options: IpcReadOptions = IpcReadOptions {})", origin: .Blood }
+        .Note { symbol: "arrow.decode_record_batch_ipc", message: "reordered to (schema, rb_tbl, body, dicts, mut scratch, options: IpcReadOptions = IpcReadOptions {})", origin: .Blood }
+        .Rename { from: "arrow.decode_schema_fb_with_limit", to: "arrow.decode_schema_fb", origin: .Blood }
+        .Rename { from: "arrow.read_file_with", to: "arrow.read_file", origin: .Blood }
+        .Rename { from: "arrow.read_stream_with", to: "arrow.read_stream", origin: .Blood }
+        .Note { symbol: "arrow.write_batch_dictionaries", message: "now requires policy: DictionaryPolicy before mut sinks and moves options to trailing defaulted slot: (mut out, batch, policy, mut scratch, mut dict_blocks, mut emitted, options: IpcWriteOptions = IpcWriteOptions {}); pass .AllowReplacement for prior behavior", origin: .Blood }
+        .Note { symbol: "arrow.write_batch_dictionaries_with", message: "removed; call write_batch_dictionaries(mut out, batch, policy, mut scratch, mut dict_blocks, mut emitted, options)", origin: .Blood }
+        .Note { symbol: "arrow.write_dictionary_message", message: "options moved to trailing defaulted slot: (mut out, dict_id, values, is_delta, mut scratch, options: IpcWriteOptions = IpcWriteOptions {})", origin: .Blood }
+        .Note { symbol: "arrow.write_encapsulated_message", message: "alignment changed from u64 to defaulted IpcAlignment = .Align8 (pass .Align8 or .Align64 positionally)", origin: .Blood }
+        .Rename { from: "arrow.write_file_with", to: "arrow.write_file", origin: .Blood }
+        .Note { symbol: "arrow.write_record_batch_message", message: "options moved to trailing defaulted slot: (mut out, batch, mut scratch, options: IpcWriteOptions = IpcWriteOptions {})", origin: .Blood }
+        .Rename { from: "arrow.write_stream_with", to: "arrow.write_stream", origin: .Blood }
+    ]
+}
