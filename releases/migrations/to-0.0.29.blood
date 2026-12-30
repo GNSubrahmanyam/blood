@@ -1,0 +1,16 @@
+// Migration rules for v0.0.29 (schema_version 1).
+//
+// Struct-field changes and behavioral changes are recorded as type-keyed
+// `.Note` entries because fields are not top-level items.
+
+Migration {
+    schema_version: 1
+    to: "0.0.29"
+    rules: [
+        .Note { symbol: "otel.BatchConfig", message: "removed unused export_timeout_ms field; configure export timeouts on otel.http.Config or otel.grpc.Config", origin: .Blood }
+        .Note { symbol: "otel.DEFAULT_EXPORT_TIMEOUT_MS", message: "removed unused constant; configure export timeouts on otel.http.Config or otel.grpc.Config", origin: .Blood }
+        .Note { symbol: "otel.TraceContext.otlp_flags", message: "removed; call SpanData.otlp_flags or Link.otlp_flags instead", origin: .Blood }
+        .Note { symbol: "otel.http.LogSink.Config", message: "replaces service_name: str = \"blood\" with resource: otel.Resource = otel.Resource {}, merged over otel.Resource.standard() at export so default service.name is \"unknown_service\"; an explicit empty service.name now wins per Resource.merge", origin: .Blood }
+        .Note { symbol: "otel.http.LogSink.Config.from_env", message: "now takes no arguments (drops default_service) and loads resource via otel.resource_from_env() from OTEL_SERVICE_NAME and OTEL_RESOURCE_ATTRIBUTES, defaulting service.name to \"unknown_service\"; call cfg.resource = cfg.resource.merge(otel.Resource.with_service_name(\"app\")) to override in code", origin: .Blood }
+    ]
+}
