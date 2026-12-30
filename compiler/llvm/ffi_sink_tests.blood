@@ -155,6 +155,7 @@ test "ffi/cargs and ffi/ccall emit zero-copy str/view str, 256B+Arena CStr, and 
     let sym_utf8 = rt_symbol_in(m, memo, "std.rt.str_utf8_valid")?
     assert ir_pool.contains("call fastcc i1 ${sym_utf8}(i64 %spaddr_")
     assert ir_pool.contains("@__blood_trap_utf8_boundary")
+    assert ir_pool.contains("ptr %s2, i64 24")
 }
 
 test "Clang C11 round-trip verifies 0->1 MiB Bytes/Vec sinks, UTF-8 trap, @budget charge/trap, and zero-copy str" {

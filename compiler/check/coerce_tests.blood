@@ -1297,6 +1297,131 @@ test "mut Vec<T> and mut Bytes -> mut [T] enforce mutability, rvalue rejection, 
     assert coerce_vb_probe("${COERCE_MUT_ARR_H}fn bad(move b: std.bytes.Bytes) -> [u8] { let lb = b; keep(mut lb) }", ".bad")?.verdict == "view_escapes"
 }
 
+test "Vec<u8>-backed std.bytes.Bytes auto-borrows to [u8] and mut [u8] and rejects spoofs" {
+    let std_hdr = "namespace std;\nstruct Vec<T> { items: buf<T> }\n"
+    let b_hdr = "namespace std.bytes;\nstruct Bytes { priv v: std.Vec<u8> }\nnamespace p;\n"
+    let pre = "${blood.own.STRICT_STD}${std_hdr}${b_hdr}"
+    let hdr = "${COERCE_MUT_ARR_H}fn r(xs: [u8]) -> u64 { 0u64 }\n"
+    let hdr2 = "${hdr}fn gswap<T>(mut xs: [T]) { () }\n"
+    let hdr3 = "${hdr2}struct Holder { raw: std.bytes.Bytes }\n"
+
+    let pv = blood.own.compile_probe_closed(
+        "${pre}${hdr3}fn ok(b: std.bytes.Bytes) -> u64 { r(b) }", ".ok",
+    )?
+    assert pv.verdict == "accepted"
+    assert pv.cfg.ops.rows.any(|op| op is blood.cfg.Op.Intrinsic { row: .BufLen, .. })
+    assert pv.cfg.ops.rows.any(|op| op is blood.cfg.Op.Intrinsic { row: .BufSlice, .. })
+
+    let mk_fn = "fn mk(move b: std.bytes.Bytes) -> std.bytes.Bytes { b }\n"
+    let pt_src = "${pre}${hdr3}${mk_fn}fn ok(move b: std.bytes.Bytes) -> u64 { r(mk(move b)) }"
+    let pt = blood.own.compile_probe_closed(pt_src, ".ok")?
+    assert pt.verdict == "accepted"
+
+    let pm = blood.own.compile_probe_closed(
+        "${pre}${hdr3}fn ok(mut b: std.bytes.Bytes) { h(mut b)\ngswap(mut b) }", ".ok",
+    )?
+    assert pm.verdict == "accepted"
+    assert pm.cfg.ops.rows.any(|op| op is blood.cfg.Op.Intrinsic { row: .BufLen, .. })
+    assert pm.cfg.ops.rows.any(|op| op is blood.cfg.Op.Intrinsic { row: .BufSliceMut, .. })
+
+    let pf_fn = "fn ok(mut x: Holder, mut xs: std.Vec<std.bytes.Bytes>) {\n"
+    let pf_src = "${pre}${hdr3}${pf_fn}h(mut x.raw)\nh(mut xs[0])\n}"
+    let pf = blood.own.compile_probe_closed(pf_src, ".ok")?
+    assert pf.verdict == "accepted"
+
+    let pfrom = blood.own.compile_probe_closed(
+        "${pre}${hdr3}fn ok(mut b: std.bytes.Bytes) -> [u8] from { b } { keep(mut b) }", ".ok",
+    )?
+    assert pfrom.verdict == "accepted"
+
+    let pvz = blood.own.compile_probe_closed(
+        "${pre}${COERCE_ZERO}fn ok(mut b: std.bytes.Bytes) { std.mem.volatile_zero(mut b) }", ".ok",
+    )?
+    assert pvz.verdict == "accepted"
+    assert pvz.cfg.ops.rows.any(|op| op is blood.cfg.Op.Intrinsic { row: .VolatileZeroBytes, .. })
+
+    let p_imm = blood.own.compile_probe_closed(
+        "${pre}${hdr3}fn bad(b: std.bytes.Bytes) { h(mut b) }", ".bad",
+    )?
+    assert p_imm.verdict == "check:cannot_mutate_immutable_borrow"
+    let p_alias = blood.own.compile_probe_closed(
+        "${pre}${hdr3}fn bad(mut b: std.bytes.Bytes) { h2(mut b, mut b) }", ".bad",
+    )?
+    assert p_alias.verdict == "live_view"
+    let p_esc = blood.own.compile_probe_closed(
+        "${pre}${hdr3}fn bad(move b: std.bytes.Bytes) -> [u8] { let lb = b\nkeep(mut lb) }", ".bad",
+    )?
+    assert p_esc.verdict == "view_escapes"
+    let p_spoof = blood.own.compile_probe_closed(
+        "${pre}${hdr3}struct Bytes { v: std.Vec<u8> }\nfn bad(b: Bytes) -> u64 { r(b) }", ".bad",
+    )?
+    assert p_spoof.verdict == "check:type_mismatch"
+    let pr_src = "${pre}${hdr3}${mk_fn}fn bad(move b: std.bytes.Bytes) { h(mut mk(move b)) }"
+    let p_rval = blood.own.compile_probe_closed(pr_src, ".bad")?
+    assert p_rval.verdict == "check:type_mismatch"
+
+    let eq_std = "namespace std;\ntrait Eq { fn eq(a: Self, b: Self) -> bool }\n"
+    let eq_sl = "impl<T: std.Eq> std.Eq for [T] { fn eq(a: Self, b: Self) -> bool { true } }\n"
+    let eq_u8 = "impl Eq for u8 { fn eq(a: Self, b: Self) -> bool { a == b } }\n"
+    let eq_v = "struct Vec<T> { items: buf<T> }\n"
+    let eq_pre = "${blood.own.STRICT_STD}${eq_std}${eq_u8}${eq_sl}${eq_v}${b_hdr}"
+    let peq = blood.own.compile_probe_closed(
+        "${eq_pre}fn ok(b: view std.bytes.Bytes, xs: [u8]) -> bool { b == xs }", ".ok",
+    )?
+    assert peq.verdict == "accepted"
+
+    // Unvouched inner Vec<u8> or outer Bytes row does not auto-borrow.
+    let vec_sig = fo_sig(
+        [.Param { index: 0 }, .Buf { elem: blood.Ordinal.of(0) }],
+        .Struct {
+            origin: blood.STD_VEC_ORIGIN,
+            fields: [blood.SigField {
+                name: "items", ty: blood.Ordinal.of(1), has_default: false, private: false,
+            }],
+            ownership: .Affine,
+        },
+        1,
+    )
+    let vb_sig = fx_sig(
+        [
+            .Int { signed: false, bits: 8 },
+            .Named { slot: blood.SlotPath { slots: [0] }, args: [blood.Ordinal.of(0)] },
+        ],
+        .Struct {
+            origin: blood.STD_BYTES_ORIGIN,
+            fields: [blood.SigField {
+                name: "v", ty: blood.Ordinal.of(1), has_default: false, private: true,
+            }],
+            ownership: .Affine,
+        },
+    )
+    let uenv = Env {
+        d: fx_def([.Param { index: 0 }], [fx_slot(2)], [.External { slot: 0 }]),
+        sigs: blood.Sigs {
+            slot: [0], defs: [fx_hash(2), fx_hash(3)],
+            sigs: [vb_sig, vec_sig], edges: [[.Some(1)], []],
+        },
+        own: fx_sig([], .Test { params: [] }),
+        own_pkg: .Some(blood.PackageId.of_root("app")),
+        row_pkgs: [blood.PackageId.of_root("std"), blood.PackageId.of_root("std")],
+        row_trusts: [.Std, .Std],
+    }
+    let us = fx_state(uenv)
+    let u_b = ty(mut us, .Int { signed: false, bits: 8 }, .Whole)?
+    let u_bt = ty(mut us, .Named { slot: blood.SlotPath { slots: [0] }, args: [] }, .Whole)?
+    let u_sl = ty(mut us, .Slice { elem: u_b }, .Whole)?
+    let _ = new_local(mut us, u_bt, .View)
+    us.param_count = 1
+    us.b.g.header.param_count = 1
+    let u_raw = v_local_use(mut us, 0, [], u_bt, fx_e(0))
+    assert std_bytes(uenv, us, u_bt, .Whole)?
+    uenv.row_trusts = [.Std, .User]
+    assert !std_bytes(uenv, us, u_bt, .Whole)?
+    assert coerce_view(uenv, mut us, u_raw, u_sl, .View, fx_e(0))? == u_raw
+    uenv.row_trusts = [.User, .Std]
+    assert !std_bytes(uenv, us, u_bt, .Whole)?
+}
+
 test "a view of Bytes infers a slice element before the first byte type is interned" {
     let env = fx_env([], coerce_std_bytes_sig("std.bytes"))
     env.own_pkg = .Some(blood.PackageId.of_root("app"))
