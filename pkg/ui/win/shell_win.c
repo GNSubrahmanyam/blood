@@ -6158,6 +6158,18 @@ uint64_t blood_ui_show_alert(
     return 0uLL;
 }
 
+// blood_ui_set_traffic_light_inset (unsupported on Windows; returns 0 cleanly)
+uint64_t blood_ui_set_traffic_light_inset(uint64_t host, uint64_t mode, float start, float top) {
+    (void)host; (void)mode; (void)start; (void)top;
+    return 0uLL;
+}
+
+// blood_ui_titlebar_insets (unsupported on Windows; returns 0 cleanly)
+uint64_t blood_ui_titlebar_insets(uint64_t host, float *out, uint64_t out_len) {
+    (void)host; (void)out; (void)out_len;
+    return 0uLL;
+}
+
 // 48. blood_ui_wait
 void blood_ui_wait(uint64_t wait_ms) {
     if (wait_ms == 0uLL || tl_win_in_live_cb || any_live_inbox_pending() ||

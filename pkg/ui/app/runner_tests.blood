@@ -510,3 +510,115 @@ test "EV_HIDDEN marks a slot hidden without closing or setting hidden_by_user, a
         }
     }
 }
+
+test "Shell.traffic_light_inset attaches, resets, and Runner diffs without spinning" {
+    let sh = ui.app.Shell.new<TWin, TMsg>()
+    let a = ui.TrafficLightInset { start: 16.0, top: 12.0 }
+    let b = ui.TrafficLightInset { start: 20.0, top: 14.0 }
+
+    // No-op before any window is declared.
+    sh.traffic_light_inset(a)
+    assert sh.len() == 0u64
+
+    // Attaches to most recent Standard window, preserved across app-wide decls; last call wins.
+    sh.window(.Main, "Main", 400.0, 300.0)
+    sh.traffic_light_inset(a)
+    sh.on_quit(.Fd { fd: 1i32 })
+    sh.every("tick", std.time.millis(100), .Fd { fd: 2i32 })
+    sh.at("due", 1_000u64, .Fd { fd: 3i32 })
+    sh.fd(4i32, .Fd { fd: 4i32 })
+    sh.frame()
+    sh.traffic_light_inset(b)
+    assert shell_traffic_light_inset(sh, 0u64) == .Some(b)
+
+    // Ignored during change probes.
+    let info = ui.WindowInfo { w: 400.0, h: 300.0, scale: 2.0, focused: true }
+    sh.begin_change_probe(.Main, info)
+    sh.window(.Main, "Main", 400.0, 300.0)
+    sh.traffic_light_inset(a)
+    let _ = sh.finish_probe()
+    assert shell_traffic_light_inset(sh, 0u64) == .Some(b)
+
+    // Ignored on FloatingPanel and OverlayHud.
+    sh.window_with(.Aux, "Panel", ui.app.WindowSpec {
+        kind: .FloatingPanel { size: ui.Size.new(200.0, 120.0) }
+    })
+    sh.traffic_light_inset(a)
+    assert shell_traffic_light_inset(sh, 1u64) is .None
+    sh.window_with(.Third, "HUD", ui.app.WindowSpec {
+        kind: .OverlayHud { size: ui.Size.new(120.0, 40.0) }
+    })
+    sh.traffic_light_inset(a)
+    assert shell_traffic_light_inset(sh, 2u64) is .None
+
+    // Duplicate WinId overwrite resets traffic_light_inset to .None.
+    sh.window(.Main, "Main 2", 400.0, 300.0)
+    assert shell_traffic_light_inset(sh, 0u64) is .None
+
+    // clear() resets last_win and stored entries.
+    sh.traffic_light_inset(a)
+    assert shell_traffic_light_inset(sh, 0u64) == .Some(a)
+    sh.clear()
+    sh.traffic_light_inset(b)
+    assert sh.len() == 0u64
+    sh.window(.Main, "Fresh", 400.0, 300.0)
+    assert shell_traffic_light_inset(sh, 0u64) is .None
+
+    // Sync planner: default .None skips; -0.0 normalizes; invalid skips without clearing applied;
+    // rejected values are not cached as applied and do not spin on repeat.
+    let applied: Option<ui.TrafficLightInset> = .None
+    let rejected: Option<ui.TrafficLightInset> = .None
+    assert plan_traffic_light_sync(true, applied, mut rejected, .None) is .Skip
+    assert plan_traffic_light_sync(false, applied, mut rejected, .Some(a)) is .Skip
+
+    let neg_zero = ui.TrafficLightInset { start: -0.0, top: -0.0 }
+    let s_nz = plan_traffic_light_sync(true, applied, mut rejected, .Some(neg_zero))
+    let .Apply { inset: .Some(nz_norm) } = s_nz else { assert false; return }
+    assert nz_norm.start.to_bits() == 0u32 && nz_norm.top.to_bits() == 0u32
+
+    // Host accepts a, then repeating a skips.
+    let sa = plan_traffic_light_sync(true, applied, mut rejected, .Some(a))
+    assert sa == .Apply { inset: .Some(a) }
+    record_traffic_light_sync(mut applied, mut rejected, .Some(a), true)
+    assert applied == .Some(a) && (rejected is .None)
+    assert plan_traffic_light_sync(true, applied, mut rejected, .Some(a)) is .Skip
+
+    // Invalid coordinates skip and preserve applied.
+    for bad in [std.f32.NAN, std.f32.INFINITY, -1.0, 512.5] {
+        let bi = ui.TrafficLightInset { start: bad, top: 8.0 }
+        assert plan_traffic_light_sync(true, applied, mut rejected, .Some(bi)) is .Skip
+        assert applied == .Some(a)
+    }
+
+    // Host rejects b: applied stays a, rejected becomes b, repeating b skips.
+    let sb = plan_traffic_light_sync(true, applied, mut rejected, .Some(b))
+    assert sb == .Apply { inset: .Some(b) }
+    record_traffic_light_sync(mut applied, mut rejected, .Some(b), false)
+    assert applied == .Some(a) && rejected == .Some(b)
+    assert plan_traffic_light_sync(true, applied, mut rejected, .Some(b)) is .Skip
+
+    // Transitioning .Some -> .None clears rejected and restores default.
+    assert plan_traffic_light_sync(true, applied, mut rejected, .None) == .Apply { inset: .None }
+    assert rejected is .None
+    record_traffic_light_sync(mut applied, mut rejected, .None, true)
+    assert applied is .None
+    assert plan_traffic_light_sync(true, applied, mut rejected, .None) is .Skip
+
+    // Headless Runner slot: default leaves both .None; rejected .Some is not cached as applied.
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let spec = ui.app.WindowSpec.standard(240.0, 160.0)
+        let _ = add_headless(mut r, .Main, "Main", spec, false)
+        let tb = std.bytes.of_str("Main")
+        apply_initial_props(mut r.live[0u64], r.fonts, .None)
+        assert (r.live[0u64].applied_traffic_light is .None)
+            && (r.live[0u64].rejected_traffic_light is .None)
+        diff_window_props(mut r.live[0u64], tb.view_of(), spec, false, true, .Some(a))
+        assert (r.live[0u64].applied_traffic_light is .None)
+            && r.live[0u64].rejected_traffic_light == .Some(a)
+        diff_window_props(mut r.live[0u64], tb.view_of(), spec, false, true, .None)
+        assert (r.live[0u64].applied_traffic_light is .None)
+            && (r.live[0u64].rejected_traffic_light is .None)
+    }
+}
