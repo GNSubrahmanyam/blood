@@ -1,0 +1,13 @@
+// Migration rules for v0.0.29 (schema_version 1).
+//
+// Struct-field additions and behavioral changes are recorded as type-keyed
+// `.Note` entries because fields are not top-level items.
+
+Migration {
+    schema_version: 1
+    to: "0.0.29"
+    rules: [
+        .Note { symbol: "parquet.ColStatsResult", message: "replaces has_int/min_int/max_int, has_uint/min_uint/max_uint, has_bytes/min_bytes/max_bytes, and has_float/min_float/max_float with defaulted inclusive (min, max) Option fields: int_bounds, uint_bounds, bytes_bounds, and float_bounds", origin: .Blood }
+        .Note { symbol: "parquet.FilterSumResult", message: "replaces parallel sums: Vec<I128> and has_val: Vec<bool> with sums: Vec<Option<I128>> (.None when no non-null row matched)", origin: .Blood }
+    ]
+}
