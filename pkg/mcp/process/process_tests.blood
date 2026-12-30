@@ -513,39 +513,43 @@ test "auto probe restarts in legacy when trailing event or ProbeFallback closes 
     }
 }
 
-test "auto probe timeout fires despite continuous non-terminal stdout lines" {
+test "auto probe timeout fires after buffered non-terminal line without waiting for Timeout" {
     if std.os.target() is .Windows | .Wasm { return }
     let init_reply = cat([
         r#"{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-11-25","#,
-        r#""capabilities":{},"serverInfo":{"name":"noisy-probe","version":"1.0"}}}"#,
+        r#""capabilities":{},"serverInfo":{"name":"buffered-probe","version":"1.0"}}}"#,
     ])
     let script = cat([
-        "npid=''\n",
-        r#"trap '[ -n "$npid" ] && kill "$npid" 2>/dev/null || true' EXIT"#, "\n",
         "while IFS= read -r line; do\n",
         r#"  case "$line" in"#, "\n",
-        r#"    *'"method":"server/discover"'*)"#, "\n",
-        "      (while printf 'noise\\n' 2>/dev/null; do :; done) &\n",
-        "      npid=$!\n",
-        "      ;;\n",
-        r#"    *'"method":"initialize"'*)"#, "\n",
-        r#"      if [ -n "$npid" ]; then kill "$npid" 2>/dev/null || true; wait "$npid" 2>/dev/null || true; npid=''; fi"#, "\n",
-        "      printf '\\n%s\\n' '", init_reply, "'\n",
-        "      ;;\n",
+        r#"    *'"method":"server/discover"'*) ;;"#, "\n",
+        r#"    *'"method":"initialize"'*) printf '%s\n' '"#, init_reply, "' ;;\n",
         r#"    *'"method":"notifications/initialized"'*) ;;"#, "\n",
         "  esac\n",
         "done\n",
     ])
     provide { std.sys.SystemProcess, std.sys.Clock.Live } {
-        let cfg = Config {
-            startup_timeout: std.time.seconds(5),
-            probe_timeout: std.time.millis(50),
-            read_timeout: std.time.seconds(5),
-            close_grace: std.time.seconds(1),
-        }
-        let (child, client) = connect(sh_cmd(script), client_cfg(.Auto), cfg)?
+        let client = mcp.client.Client.new(client_cfg(.Auto))?
+        let child = Child.spawn(sh_cmd(script), test_config())?
+        // With probe_ns = 0, the first line yields InvalidMessage without returning .Timeout.
+        // Expiring the probe right after it drops id 1 so the buffered mismatch reply is ignored;
+        // without the post-event check, the next 0-ns step consumes id 1 and fails VersionMismatch.
+        child.read_buf.push_str("noise\n")
+        child.read_buf.push_str(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2099-01-01"],"capabilities":{}}}"#,
+        )
+        child.read_buf.push_str("\n")
+        let outcome = drive_handshake(
+            mut child,
+            mut client,
+            std.time.Timer.start(),
+            std.time.seconds(5).ns.to_u64(),
+            0,
+            true,
+        )
         let ver = client.protocol_version()
         let _ = child.close(mut client)
+        assert outcome is .Ready
         assert ver == .Some("2025-11-25")
     }
 }
