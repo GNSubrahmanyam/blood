@@ -360,6 +360,7 @@ test "priv impl requires a private trait, type argument, target type, or bound" 
                 pub struct Wrap<T> { pub x: T }
                 pub struct Pair<T> { pub x: T }
                 priv struct Hidden { n: u64 }
+                pub enum OpenEnum { A }
                 priv enum HiddenEnum { A }
                 priv type HiddenPos = u64 where self > 0u64
             """
@@ -370,6 +371,7 @@ test "priv impl requires a private trait, type argument, target type, or bound" 
                 priv impl Marker for HiddenEnum {}
                 priv impl Marker for HiddenPos {}
                 priv impl Tagged<Hidden> for Open {}
+                priv impl Tagged<HiddenEnum.A> for SealedFields {}
                 priv impl Marker for Wrap<Hidden> {}
                 priv impl Marker for (Open, Hidden) {}
                 priv impl Marker for [Hidden] {}
@@ -394,6 +396,7 @@ test "priv impl requires a private trait, type argument, target type, or bound" 
                 ("marker", "priv impl Marker for Open {}"),
                 ("builtin", "priv impl Marker for u64 {}"),
                 ("pub-arg", "priv impl Tagged<Open> for Open {}"),
+                ("pub-variant", "priv impl Tagged<OpenEnum.A> for Open {}"),
                 ("pub-bound", "priv impl<T: Bound> Marker for Wrap<T> {}"),
                 ("pub-tuple", "priv impl Marker for (Open, u64) {}"),
                 ("pub-slice", "priv impl Marker for [Open] {}"),
