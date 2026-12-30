@@ -179,14 +179,30 @@ needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
 
 priv struct Publication { next: Anchor, frame: Frame, raw: Vec<u8> }
 
-priv fn finish_publication(store: Store, prior: Option<Anchor>, history_len: u64, journal: u64, move directory: Vec<Block>, size: u64) -> Publication fails { DiskFault } {
-    let frame = make_frame(store, prior, history_len, move directory, size)?
+priv fn finish_publication(
+    store: Store,
+    prior: Option<Anchor>,
+    history_len: u64,
+    journal: u64,
+    move directory: Vec<Block>,
+    size: u64,
+    spec_opt: Option<PublishSpec> = .None,
+) -> Publication fails { DiskFault } {
+    let frame = make_frame(store, prior, history_len, move directory, size, spec_opt)?
     validate_frame(frame, prior, store)?
     let raw = wal_frame(frame)
-    if raw.len() > MAX_FRAME + 40 { fail DiskFault.Limit }
+    if raw.len() > MAX_FRAME + ENVELOPE_OVERHEAD { fail DiskFault.Limit }
+    let next_fence = if frame.head is .Default {
+        frame.fence
+    } else {
+        let .Some(a) = prior else { fail DiskFault.Corrupt }
+        a.fence
+    }
+    let next_journal = std.u64.checked_add(journal, raw.len()) ?? fail DiskFault.Limit
     let next = Anchor {
-        format: layout(prior), fence: frame.fence, serial: frame.serial,
-        journal: journal + raw.len(), extent: frame.end, checksum: wal_address(raw)
+        format: layout(prior), fence: next_fence, serial: frame.serial,
+        journal: next_journal, extent: frame.end, checksum: wal_address(raw),
+        log_gen: frame.log_gen, std_genesis: frame.std_genesis, heads: frame.heads,
     }
     Publication { next, frame, raw }
 }
@@ -194,6 +210,7 @@ priv fn finish_publication(store: Store, prior: Option<Anchor>, history_len: u64
 priv fn stream_objects_into(
     fd: std.os.Fd, store: Store, prior: Option<Anchor>, history_len: u64,
     extent: u64, journal: u64, addresses: Vec<blood_core.ContentDigest>,
+    head_table_raw: [u8], move spec: PublishSpec,
 ) -> Publication needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let sink = pack_sink_new(extent)
     errdefer {
@@ -202,25 +219,34 @@ priv fn stream_objects_into(
         if sink.touched { let _ = try std.sys.Fs.truncate(fd, extent) }
     }
     let directory = stream_pack_sorted(mut sink, fd, store.pages, addresses)?
+    if head_table_raw.len() > 0 {
+        spec.heads = .Some(stream_page(mut sink, fd, head_table_raw)?)
+    }
     pack_sink_flush(mut sink, fd)?
-    finish_publication(store, prior, history_len, journal, move directory, sink.written - extent)?
+    finish_publication(
+        store, prior, history_len, journal, move directory, sink.written - extent, .Some(spec),
+    )?
 }
 
-/// Stream `addresses` straight into `path` at `extent` through `PackSink` and validate the
-/// resulting WAL frame without buffering the whole object segment in memory.
+/// Stream `addresses` (and an optional trailing `HeadTable` envelope) straight into `path`
+/// at `extent` through `PackSink` and validate the resulting WAL frame without buffering
+/// the whole object segment in memory.
 priv fn stream_publication(
     path: str, store: Store, prior: Option<Anchor>, history_len: u64,
-    extent: u64, journal: u64, addresses: Vec<blood_core.ContentDigest>, mut cuts: Cuts,
+    extent: u64, journal: u64, addresses: Vec<blood_core.ContentDigest>,
+    head_table_raw: [u8], move spec: PublishSpec, mut cuts: Cuts,
 ) -> Publication needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    if addresses.len() == 0 {
-        let batch = finish_publication(store, prior, history_len, journal, [], 0)?
+    if addresses.len() == 0 && head_table_raw.len() == 0 {
+        let batch = finish_publication(store, prior, history_len, journal, [], 0, .Some(spec))?
         write_segment(path, extent, [], mut cuts)?
         return batch
     }
     let fd = open_segment(path, extent, mut cuts)?
     defer std.sys.close_quiet(move fd)
     try {
-        let batch = stream_objects_into(fd, store, prior, history_len, extent, journal, addresses)?
+        let batch = stream_objects_into(
+            fd, store, prior, history_len, extent, journal, addresses, head_table_raw, move spec,
+        )?
         cuts.edge()?
         std.sys.Fs.sync(fd, cuts.mode)?
         cuts.edge()?
@@ -458,6 +484,8 @@ priv fn install_with(
     mut cuts: Cuts,
     label: str,
     mut detached: bool,
+    head: HeadId = .Default,
+    expected_head: Option<blood_core.PublishFence> = .None,
 ) -> (Anchor, Frame, Option<PinnedBacking>, GenesisPin)
 needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
     detached = false
@@ -476,7 +504,8 @@ needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
     let mounted = false
     let pin_kind = GenesisPin.Unchanged
     let pinned_raw: Option<(Vec<u8>, Map<blood_core.ContentDigest, (u64, u64)>)> = .None
-    if prior is .Some(old) && old.fence.generation.value == 0 {
+    let spec = default_publish_spec(prior)
+    if prior is .Some(old) && old.log_gen == 0 {
         pin_kind = .Private
         // Settle any prior unsynced HEAD rename (e.g. a crashed or interrupted
         // `Session.reset_stale_backing` before its trailing directory sync)
@@ -491,6 +520,10 @@ needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
         if store.pages.std_prefix is .Some(g) {
             pin_kind = pin_genesis(dir, g, store.pages.std_raw, cuts.mode, std_backing_dir)?
             mounted = true
+            let base = g.directory.head.tree
+            let base_id = base.id()
+            spec.std_genesis = .Some(base_id)
+            if !store.versions.contains(base_id) { spec.std_snap = .Some(base) }
         } else if seal is .Some(key) && prefix != 0 {
             if move (pin_backing_bytes(share, dir, store.pages, prefix, key)?) is .Some(bytes) {
                 let ranges = backing_ranges(bytes.view_of())?
@@ -501,13 +534,34 @@ needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
         // Nothing at genesis owns a pack: a failed or crashed pin must not
         // leave one for a later audit to mount.
         if !mounted && skip == 0 { discard_backing_synced(dir, mut cuts)? }
-    } else if prior is .Some(old) && old.fence.generation.value > 0 {
+    } else if prior is .Some(old) && old.log_gen > 0 {
         detach_shared_backing(dir, mut detached)?
+    }
+    let head_table_raw: Vec<u8> = []
+    if !(head is .Default) {
+        let .Some(old) = prior else { fail DiskFault.Corrupt }
+        let .Some(exp) = expected_head else { fail DiskFault.Corrupt }
+        let ht_reads = Reads {}
+        let entries = load_anchor_heads(dir, old, mut ht_reads)?
+        match find_head_entry(entries.view_of(), head) {
+            .Some(cur) => if cur.fence != exp { fail DiskFault.Superseded }
+            .None => if !absent_head_matches(old, head, exp) { fail DiskFault.Superseded }
+        }
+        upsert_head_entry(
+            mut entries,
+            HeadEntry { id: head, snapshot: store.head(), fence: store.fence() },
+        )
+        head_table_raw = head_table_bytes(entries.view_of())?
+        spec.head = head
+        spec.expected = .Some(exp)
     }
     let excluded: Vec<blood_core.ContentDigest> = []
     let addresses = if !mounted && skip == 0 { ordered_addresses(store.pages.staged()) }
         else { overlay_addresses(store, skip, mut excluded)? }
-    let batch = stream_publication(part_path(dir, layout(prior), "objects"), store, prior, history_len, extent, journal, addresses, mut cuts)?
+    let batch = stream_publication(
+        part_path(dir, layout(prior), "objects"), store, prior, history_len,
+        extent, journal, addresses, head_table_raw.view_of(), move spec, mut cuts,
+    )?
     write_segment(part_path(dir, batch.next.format, "journal"), journal, batch.raw, mut cuts)?
     if prior is .None { sync_directory(dir, mut cuts)? }
     replace_anchor(dir, batch.next, mut cuts)?
@@ -693,7 +747,7 @@ priv fn swap_checkpoint_with(mut s: Session, publish: bool, outer: Option<std.sy
         // `HEAD` has not advanced since `stage_checkpoint` and `.Exclusive` blocks new stagers,
         // so `tmp_obj` is still ours; unlink before `held` closes on any later failure.
         errdefer { let _ = try std.sys.Fs.remove(tmp_obj) }
-        if s.anchor.fence.generation.value > 0 {
+        if s.anchor.log_gen > 0 {
             let detached = false
             {
                 errdefer if detached { s.backing_index = .None }
@@ -706,7 +760,10 @@ priv fn swap_checkpoint_with(mut s: Session, publish: bool, outer: Option<std.sy
     }
     defer std.sys.close_quiet(move lock)
     let old = s.anchor.format
-    commit_checkpoint_parts(s.dir, old, s.anchor.fence.generation.value == 0, next.anchor, next.header.view_of(), obj_path, wal_path, mut cuts)?
+    commit_checkpoint_parts(
+        s.dir, old, s.anchor.log_gen == 0, next.anchor,
+        next.header.view_of(), obj_path, wal_path, mut cuts,
+    )?
     let _ = stamp_owner(s.dir, s.owner_label)
     // HEAD and its directory are now durable. Until here the previous
     // journal and pack were byte-for-byte intact, including on I/O error.
@@ -714,8 +771,9 @@ priv fn swap_checkpoint_with(mut s: Session, publish: bool, outer: Option<std.sy
     // committed checkpoint as failed nor leaves `s` pinned to the retired
     // incarnation; the next checkpoint deletes leftovers in `commit_checkpoint_parts`.
     s.anchor = next.anchor
+    if !(s.head is .Default) { s.head_fence = .Some(s.store.fence()) }
     s.durable_count = next.base.count
-    s.latest = next.base.last == next.base.tip
+    s.latest = next.base.last == s.store.tip
     s.base = .Some(move next.base)
     s.frames.clear()
     s.blocks.clear()
@@ -755,7 +813,10 @@ pub fn Session.is_compaction_of(s: Session, prior: Anchor) -> bool {
     next_incarnation(prior.format) == .Some(s.anchor.format)
         && s.anchor.fence == prior.fence
         && s.anchor.serial == prior.serial
-        && s.anchor.fence.generation.value != 0
+        && s.anchor.log_gen == prior.log_gen
+        && s.anchor.log_gen != 0
+        && s.anchor.std_genesis == prior.std_genesis
+        && heads_same_content(s.anchor.heads, prior.heads)
         && is_pure_compaction_shape(s.anchor, s.base, s.frames.view_of())
 }
 
@@ -771,6 +832,10 @@ priv fn reanchor_if_same_fence_with(mut s: Session, outer: Option<std.sys.FileId
     defer std.sys.close_quiet(move lock)
     let latest = disk_anchor(s.dir)?
     if latest.fence != s.anchor.fence || latest.serial != s.anchor.serial { return false }
+    if latest.log_gen != s.anchor.log_gen || latest.std_genesis != s.anchor.std_genesis {
+        return false
+    }
+    if !heads_same_content(latest.heads, s.anchor.heads) { return false }
     if latest == s.anchor { return true }
     // A reset always consumes `next_incarnation(s.anchor.format)` at generation
     // 0, and any subsequent compaction advances at least one more incarnation.
@@ -779,7 +844,7 @@ priv fn reanchor_if_same_fence_with(mut s: Session, outer: Option<std.sys.FileId
     // `reset -> identical-fence republish -> compact` (including divergent
     // `gen >= 2` side-branch histories) with no on-disk format change.
     if next_incarnation(s.anchor.format) != .Some(latest.format) { return false }
-    if latest.fence.generation.value == 0 { return false }
+    if latest.log_gen == 0 { return false }
     let fd = read_part(s.dir, latest.format, "objects")?
     defer std.sys.close_quiet(move fd)
     let ledger = std.bytes.Bytes.new()
@@ -788,7 +853,7 @@ priv fn reanchor_if_same_fence_with(mut s: Session, outer: Option<std.sys.FileId
     // pages, full or sparse `versions`, and uncommitted edits), `s.sparse`, and
     // `s.history_len` stay intact. Reject mismatched history metadata before
     // mutating `s`, matching `admit_history_with`.
-    let inv = inventory(s.dir, latest, fd, true, mut ledger, mut reads)?
+    let inv = inventory(s.dir, latest, fd, true, mut ledger, mut reads, s.head)?
     // Check pure-compaction shape before `inv.count` so a reset followed by a
     // same-fence republish (with tail frames) returns `false` (`Superseded`)
     // rather than `DiskFault.Corrupt`. Evicting mounted/lazily admitted backing
@@ -829,17 +894,34 @@ priv fn publish_once(mut s: Session, outer: Option<std.sys.FileId>, mut cuts: Cu
         return
     }
     let detached = false
+    let expected_head: Option<blood_core.PublishFence> =
+        if s.head is .Default { .None } else { .Some(s.owner()) }
     let (anchor, frame, pinned, pin_kind) = {
         errdefer if detached { s.backing_index = .None }
         install_with(
             s.dir, s.store, .Some(s.anchor), s.history_len, s.prefix, s.seal, s.share,
             s.std_backing_dir, outer, mut cuts, s.owner_label, mut detached,
+            s.head, expected_head,
         )?
     }
     if detached { s.backing_index = .None }
+    // When the first mounted commit prepended `std_genesis` to `frame.added`,
+    // mirror the exact replay insertion order in `s.store.versions`.
+    if s.anchor.log_gen == 0 && anchor.std_genesis is .Some(sg_id)
+        && !s.store.versions.contains(sg_id)
+    {
+        let prior_rows = s.store.history()[0..s.history_len].to_vec()
+        let rebuilt: Map<blood_core.SnapshotId, blood_core.Snapshot> = []
+        for snap in prior_rows { rebuilt.insert(snap.id(), snap) }
+        for snap in frame.added { rebuilt.insert(snap.id(), snap) }
+        s.store.versions = move rebuilt
+    }
+    let added_len = frame.added.len()
+    if added_len > 0 { s.latest = frame.added[added_len - 1] == s.store.tip }
     s.frames.push(Segment { start: frame.start, directory: move frame.directory })
     s.anchor = anchor
-    s.durable_count += frame.added.len()
+    if !(s.head is .Default) { s.head_fence = .Some(frame.fence) }
+    s.durable_count += added_len
     s.history_len = s.store.versions.len()
     match move pinned {
         .Some(pack) => {
@@ -1066,7 +1148,7 @@ priv fn write_genesis_checkpoint(
     mut cuts: Cuts,
 ) -> Replacement needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let ledger = std.bytes.Bytes.new()
-    let staged = write_staged_replacement(dir, fresh, seed, ledger, next_format, mut cuts)?
+    let staged = write_staged_replacement(dir, fresh, seed, ledger, [], next_format, mut cuts)?
     let obj_path = part_path(dir, next_format, "objects")
     let wal_path = part_path(dir, next_format, "journal")
     {
@@ -1100,13 +1182,13 @@ pub fn Session.reset_stale_backing(
     mut cuts: Cuts,
 ) -> Session.BackingReset
 needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
-    if s.dir == "" || s.anchor.fence.generation.value == 0 {
+    if s.dir == "" || s.anchor.log_gen == 0 {
         return .Kept
     }
     if s.anchor.fence.scope != branch_scope(writer, branch) || s.store.writer != writer {
         return .Skipped
     }
-    if s.store.fence() != s.anchor.fence || s.store.pages.staged().len() != 0 {
+    if s.store.fence() != s.owner() || s.store.pages.staged().len() != 0 {
         return .Skipped
     }
     let .Some(next_format) = next_incarnation(s.anchor.format) else { return .Skipped }
@@ -1143,12 +1225,21 @@ needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
         journal: 0,
         extent: 0,
         checksum: blood_core.ContentDigest.zero(),
+        log_gen: 0,
+        std_genesis: .None,
+        heads: .None,
     }
     let next = write_genesis_checkpoint(s.dir, old, next_format, fresh, seed, mut cuts)?
     let _ = stamp_owner(s.dir, s.owner_label)
     // HEAD and its fresh genesis incarnation are durable; update `s` before
     // best-effort retirement so cleanup failures cannot report failure on a
     // committed reset.
+    if s.head is .Default {
+        s.head_fence = .None
+    } else {
+        fresh.scope = head_scope_of(next.anchor.fence.scope, s.head)
+        s.head_fence = .Some(fresh.fence())
+    }
     s.store = move fresh
     s.anchor = next.anchor
     s.history_len = 1
