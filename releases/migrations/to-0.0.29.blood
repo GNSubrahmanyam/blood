@@ -2,6 +2,13 @@
 //
 // Struct-field additions and behavioral changes are recorded as type-keyed
 // `.Note` entries because fields are not top-level items.
+//
+// Other wire/behavioral changes without a single-symbol rewrite (for UPGRADE.md):
+// - `priv impl` and `@derive priv impl` are now rejected with `privacy_violation`
+//   when the trait, trait type arguments, target type, and generic bounds name
+//   only public declarations (including builtin types and `pub` structs with
+//   `priv` fields). Omit `priv` to write a bare `impl`, or wrap the target in a
+//   `priv` newtype.
 
 Migration {
     schema_version: 1
