@@ -535,7 +535,8 @@ test "qv2_run dev build retries once eagerly on corrupt clean close-cache body" 
 
         // 3. Non-writable close-cache (cannot evict `m-*.bin` or rewrite `u-*.bin`): a single lazy
         //    attempt reports `LazyBodyInvalid` and leaves `mpath` intact; `qv2_run` retries once
-        //    eagerly and succeeds without wedging.
+        //    eagerly and succeeds without wedging. Skipped under uid 0 (chmod 0555 does not block
+        //    root); read-only non-eviction itself is always covered in body_store_tests.blood.
         if blood.drive_core.host_geteuid() != 0u32 {
             rt_run_cmd("chmod", "0555", cdir)?
             defer { let _: Option<()> = try rt_run_cmd("chmod", "0700", cdir) }

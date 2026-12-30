@@ -1242,11 +1242,11 @@ priv fn lazy_restore_from_disk(
     true
 }
 
-/// Read-only inputs of [[qv2_artifacts]]; mutable session, site, disk, profile and product cursors
-/// stay explicit parameters.
 @derive(Copy, Eq)
 priv enum Qv2CloseMode { Default, Eager }
 
+/// Read-only inputs of [[qv2_artifacts]]; mutable session, site, disk, profile and product cursors
+/// stay explicit parameters.
 priv struct Qv2ArtifactsEnv {
     cmd: view Command
     roots: view Vec<V2Root>

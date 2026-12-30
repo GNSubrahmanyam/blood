@@ -284,14 +284,31 @@ test "body_store: verbatim 32-unit group reuse matches fresh encode and rejects 
     assert close_decode_bucket_header_with(zhf.view_of(), zhd, zhf.len().to_u32(), zfl, n.to_u32(), mut dsc, mut plain) is .None
 
     // Aggregate plaintext across header + chunks must stay within QUERY_UNPACK_LIMIT.
+    // Grow each enlarged chunk's final head `in_len` by the same delta so contiguous chunk
+    // coverage stays valid and only the aggregate limit rejects the oversized case.
     assert hdr.chunks.len() >= 2u64
-    let big_hdr = CloseBucketHeader { heads: hdr.heads.clone(), chunks: hdr.chunks.clone() }
-    let half = (QUERY_UNPACK_LIMIT / 2u64 + 1u64).to_u32()
-    big_hdr.chunks[0].plain_len = half
-    big_hdr.chunks[1].plain_len = half
-    let (bhf, bhd) = close_frame_encode(.Bucket, blood_core.packed(big_hdr).view_of()) ?? fail NotFound {}
-    let bfl = (bhf.len() + (f0.len() - hl0.to_u64())).to_u32()
-    assert close_decode_bucket_header_with(bhf.view_of(), bhd, bhf.len().to_u32(), bfl, n.to_u32(), mut dsc, mut plain) is .None
+    for (target_u64, expect_ok) in [
+        (QUERY_UNPACK_LIMIT / 4u64, true),
+        (QUERY_UNPACK_LIMIT / 2u64 + 1u64, false),
+    ] {
+        let target = target_u64.to_u32()
+        let test_hdr = CloseBucketHeader { heads: hdr.heads.clone(), chunks: hdr.chunks.clone() }
+        for ci in [0u32, 1u32] {
+            let old_len = test_hdr.chunks[ci.to_u64()].plain_len
+            assert target > old_len
+            let last_opt: Option<u64> = .None
+            for hi in 0..test_hdr.heads.len() {
+                if test_hdr.heads[hi].chunk == ci { last_opt = .Some(hi) }
+            }
+            let .Some(last_hi) = last_opt else { fail NotFound {} }
+            test_hdr.chunks[ci.to_u64()].plain_len = target
+            test_hdr.heads[last_hi].in_len = test_hdr.heads[last_hi].in_len + (target - old_len)
+        }
+        let (thf, thd) = close_frame_encode(.Bucket, blood_core.packed(test_hdr).view_of()) ?? fail NotFound {}
+        let tfl = (thf.len() + (f0.len() - hl0.to_u64())).to_u32()
+        let decoded = close_decode_bucket_header_with(thf.view_of(), thd, thf.len().to_u32(), tfl, n.to_u32(), mut dsc, mut plain)
+        assert decoded.is_some() == expect_ok
+    }
 
     // Empty/non-empty CloseBucketRef bounds check.
     assert close_bucket_ref_in_bounds(close_empty_bucket_ref())
