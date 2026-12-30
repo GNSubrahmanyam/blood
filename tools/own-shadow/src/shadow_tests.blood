@@ -101,8 +101,16 @@ test "compare_reports classifies diffs, read drift, caps, and exit precedence" {
     let err = error_result("s/", "boom")
     assert scopes_exit_code([soft]) == 0u8
     assert scopes_exit_code([ans.clone(), ord, ref_ok]) == 1u8
-    assert scopes_exit_code([ans, err.clone()]) == 2u8
+    assert scopes_exit_code([ans.clone(), err.clone()]) == 2u8
     assert scopes_exit_code([err, acc_ok]) == 3u8
+
+    // Narrowed child verdicts participate in exit-code precedence.
+    let with_child_err = ans.clone()
+    with_child_err.narrowed = [to_file_diff(error_result("s/a.blood", "timeout"))]
+    assert scopes_exit_code([with_child_err]) == 2u8
+    let with_child_acc = ans
+    with_child_acc.narrowed = [to_file_diff(acc_dup)]
+    assert scopes_exit_code([with_child_acc]) == 3u8
 }
 
 priv layer ForbidSpawn: std.sys.Process needs { std.sys.Process } {
@@ -221,13 +229,18 @@ test "CLI validates flags, scopes, path anchoring, and --json output" {
             assert resolve_path_in(.Windows, rel, "--base", true) == .Ok("C:\\repo\\bin\\b.exe")
             assert resolve_path_in(.Windows, abs, "--base", true) == .Ok("C:\\b.exe")
         }
+        std.sys.Fs.make_dir_all("/tmp/db")?
+        let rel_tmp = std.sys.EnvMap.from([("BLOOD_STD_STORE", "0"), ("TMPDIR", "reltmp")])?
         provide { ForbidSpawn } {
             let only_base: Vec<std.bytes.Bytes> = [
                 cli.testing.raw_arg("--base", []), cli.testing.raw_arg("/b", []),
             ]
             assert exec_raw(only_base.view_of()) == 2u8
-            assert run_cli(["--base-db", "/a"]) == 2u8
-            assert run_cli(["--base-db", "/a", "--cand-db", "/a"]) == 2u8
+            assert run_cli(["--base-db", "/tmp/db"]) == 2u8
+            assert run_cli(["--base-db", "/tmp/db", "--cand-db", "/tmp/db"]) == 2u8
+            assert run_cli(["--base-db", "/tmp/db", "--cand-db", "/tmp/db/."]) == 2u8
+            assert run_cli(["--base-db", "/tmp/new", "--cand-db", "/tmp/./new"]) == 2u8
+            assert run_cli(["--base-db", "/tmp/new", "--cand-db", "/tmp/db/../new"]) == 2u8
             assert run_cli(["--frozen"]) == 2u8
             assert run_cli(["--max-diffs", "0"]) == 2u8
             assert run_cli(["--timeout", "0"]) == 2u8
@@ -235,12 +248,17 @@ test "CLI validates flags, scopes, path anchoring, and --json output" {
             assert run_cli(["/abs"]) == 2u8
             assert run_cli(["a\\b"]) == 2u8
             assert run_cli(["C:foo"]) == 2u8
+            // Relative TMPDIR is rejected by TempDir before spawning either compiler.
+            let rel_rc = provide { std.sys.Env.Fixed(move rel_tmp) } { run_cli(["std/"]) }
+            assert rel_rc == 2u8
         }
-        let code = provide { MockShadowProc(false) } { run_cli(["--json", "std/"]) }
-        assert code == 0u8
-        let encoded = std.json.encode(ShadowReport {
-            schema: SCHEMA_VERSION, base_bin: "/a", cand_bin: "/b", scopes: [], exit_code: 0u8,
-        })
-        assert (try std.json.decode<ShadowReport>(encoded)) is .Ok(r) && r.schema == "own-shadow.v1"
+        provide { std.sys.Stdio.Capture, MockShadowProc(false) } {
+            assert run_cli(["--json", "std/"]) == 0u8
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            let .Ok(r) = (try std.json.decode<ShadowReport>(out)) else { assert false; return }
+            assert r.schema == "own-shadow.v1" && r.exit_code == 0u8
+            assert r.scopes.len() == 1u64 && r.scopes[0].scope == "std/"
+            assert r.scopes[0].verdict is .Match
+        }
     }
 }

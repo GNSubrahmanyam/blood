@@ -82,6 +82,64 @@ priv fn resolve_path_in(
     anchor_to_cwd_in(flavor, raw, label)
 }
 
+/// Splits the final raw component off an anchored, non-root path without folding `..` before
+/// symlinks are resolved.
+priv fn peel_last_segment(flavor: std.path.PathFlavor, p: str) -> Option<(str, str)> {
+    let b: [u8] = p
+    let end: u64 = b.len()
+    while end > 0u64 && std.path.is_sep_in(flavor, b[end - 1u64]) {
+        if std.path.is_root_in(flavor, p[0u64..end]) { return .None }
+        end -= 1u64
+    }
+    if end == 0u64 || std.path.is_root_in(flavor, p[0u64..end]) { return .None }
+    let cut: u64 = end
+    while cut > 0u64 && !std.path.is_sep_in(flavor, b[cut - 1u64]) { cut -= 1u64 }
+    if cut == 0u64 { return .None }
+    let parent_end: u64 = cut
+    while parent_end > 1u64 && std.path.is_sep_in(flavor, b[parent_end - 1u64])
+        && !std.path.is_root_in(flavor, p[0u64..parent_end])
+    {
+        parent_end -= 1u64
+    }
+    .Some((p[0u64..parent_end].clone(), p[cut..end].clone()))
+}
+
+/// Resolves `path` to its canonical physical path (and `FileId` when it exists), walking up to
+/// the nearest existing ancestor when the store directory has not been created yet.
+priv fn store_identity_in(
+    flavor: std.path.PathFlavor, path: str, label: str,
+) -> Result<(str, Option<std.sys.FileId>), str> needs { std.sys.Fs } {
+    let cur: str = path.clone()
+    let tail: Vec<str> = []
+    loop {
+        let full: str = try { std.sys.Fs.resolve(cur)? } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+                let .Some((parent, leaf)) = peel_last_segment(flavor, cur) else {
+                    return .Ok((std.path.normalize_in(flavor, path), .None))
+                }
+                tail.push(leaf)
+                cur = parent
+                continue
+            },
+            std.sys.IoError { kind, .. } =>
+                return .Err("cannot resolve ${label} '${path}': ${kind}"),
+        }
+        let k: u64 = tail.len()
+        while k > 0u64 {
+            k -= 1u64
+            full = std.path.join_in(flavor, full, tail[k])
+        }
+        let norm: str = std.path.normalize_in(flavor, full)
+        let fid: Option<std.sys.FileId> = if tail.len() == 0u64 {
+            match try std.sys.Fs.stat(norm) {
+                .Ok(st) => st.file_id(),
+                .Err(_) => .None,
+            }
+        } else { .None }
+        return .Ok((norm, fid))
+    }
+}
+
 priv fn resolve_stores_in(
     flavor: std.path.PathFlavor,
     base_opt: Option<std.path.OsPath>,
@@ -98,7 +156,14 @@ priv fn resolve_stores_in(
             let cand_db: str = match resolve_path_in(flavor, cp, "--cand-db", false) {
                 .Ok(s) => s, .Err(e) => return .Err(e),
             }
-            if base_db == cand_db { return .Err("--base-db and --cand-db must differ") }
+            let (bk, bid) = match store_identity_in(flavor, base_db, "--base-db") {
+                .Ok(v) => v, .Err(e) => return .Err(e),
+            }
+            let (ck, cid) = match store_identity_in(flavor, cand_db, "--cand-db") {
+                .Ok(v) => v, .Err(e) => return .Err(e),
+            }
+            let same_id: bool = bid is .Some(a) && cid is .Some(b) && a == b
+            if bk == ck || same_id { return .Err("--base-db and --cand-db must differ") }
             .Ok(.Some(StorePair { base_db, cand_db }))
         },
         _ => .Err("pass both --base-db and --cand-db, or neither"),

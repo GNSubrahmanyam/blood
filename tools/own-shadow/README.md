@@ -11,16 +11,19 @@ against separate `--db` stores (reused across scopes within one run, removed on 
 `--keep-dbs` or caller-supplied stores are used) and compares `V2Report`:
 
 - **Verdict & diagnostics:** `ok`, `stage`, diagnostic multiset and order, and `causes`
-  (`b2.query.diagnostics.v1`). Any dropped or replaced baseline diagnostic, or `ok: false -> true`,
-  is classified as `NEW_ACCEPTANCE` (stop-ship).
-- **Facet-digest answers:** `answers` (`b2.query.answers.v1`), which hashes every member's
-  `Phase.Access` `.ControlFlowLoan` (packed `BodyFactsSig`) and `.CheckedUnit` (packed `AccessUnit`)
-  digests (plus `Contract` and `Check` on bare workspace checks), alongside `head`, `roots`,
-  `bindings`, and `defs`. Because `answers` combines both `Access` facets into one digest, any
-  1-bit change is detected, though distinguishing a `FactsSig` diff from a `CheckedUnit` diff
-  requires inspecting the narrowed file directly.
-- **Read counts:** `work.observations` and `work.absent` drift is always reported as
-  `read_diff=true`, and treated as `ANSWER_DIFF` when `--strict-reads` is passed.
+  (`b2.query.diagnostics.v1` on check reports; `b2.query.load-faults.v1` on load refusals). Any
+  dropped or replaced baseline diagnostic, or `ok: false -> true`, is classified as
+  `NEW_ACCEPTANCE` (stop-ship).
+- **Facet-digest answers:** `answers` (`b2.query.answers.v1` on check reports;
+  `b2.query.refusals.v1` on load refusals), which hashes every member's `Phase.Access`
+  `.ControlFlowLoan` (packed `BodyFactsSig`) and `.CheckedUnit` (packed `AccessUnit`) digests
+  (plus `Contract` and `Check` on bare workspace checks), alongside `head`, `roots`, `bindings`,
+  and `defs`. Because `answers` combines both `Access` facets into one digest, any 1-bit change is
+  detected, though distinguishing a `FactsSig` diff from a `CheckedUnit` diff requires inspecting
+  the narrowed file directly.
+- **Read counts:** `work.observations` and `work.absent` drift is reported as `read_diff=true` on
+  each top-level scope and on diverging narrowed entries, and treated as `ANSWER_DIFF` (including
+  during narrowing) when `--strict-reads` is passed.
 - **Warm narrowing:** when a directory scope reports `ANSWER_DIFF` with matching `head`,
   `own-shadow` probes child `.blood` files and subdirectories with `--frozen` against the warm
   stores (skipping hidden entries, symlinks, `target/`, `package.blood`, `workspace.blood`, and
