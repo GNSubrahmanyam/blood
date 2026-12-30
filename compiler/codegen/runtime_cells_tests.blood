@@ -25,7 +25,11 @@ test "shared buffer guard, Bytes/StringPool length offset, and SSO tag constants
     assert BUF_LEN_OFFSET == 8u64
     assert BYTES_LEN_OFFSET == 24u64
     assert std.mem.size_of<std.ffi.StringPool>() == std.mem.size_of<std.bytes.Bytes>()
-    assert std.mem.size_of<std.bytes.Bytes>() == BYTES_LEN_OFFSET + 8u64
+    assert std.mem.size_of<std.bytes.Bytes>() == 24u64
+    assert std.mem.size_of<std.ffi.StringPool>() == 24u64
+    if !(std.os.target() is .Wasm) {
+        assert std.mem.size_of<Option<std.bytes.Bytes>>() == 24u64
+    }
 
     let m = BirModule {
         types: [BirTypeNode.Scalar { scalar: BirScalar.U8 }, BirTypeNode.Buf { elem: 0u32 }, BirTypeNode.Scalar { scalar: BirScalar.U64 }],

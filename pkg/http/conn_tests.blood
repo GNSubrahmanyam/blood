@@ -800,8 +800,8 @@ test "keep-alive gates every request head before its body (the gate is per reque
     assert h3.checks == 2 && h3.handles == 1
 }
 
-test "Conn fits in 128 bytes" {
-    assert std.mem.size_of<Conn>() == 128
+test "Conn fits in 112 bytes" {
+    assert std.mem.size_of<Conn>() == 112
 }
 
 test "a corrupt chunk snapshot closes the connection before dispatch or pipelining" {
@@ -1534,8 +1534,8 @@ test "feed_raw grows a wipe-marked upgraded rx with conn_reserve_rx_wipe capacit
     expected.push_bytes(raw.view_of())
     c.feed_raw(raw.view_of())
     assert wants_wipe_rx(c)
-    // max(64 * 2, 4 + 200) == 204 distinguishes conn_reserve_rx_wipe from unguarded Bytes.push_bytes doubling 64 -> 256.
-    assert c.rx.cap() == 204u64
+    // conn_reserve_rx_wipe requests max(64 * 2, 4 + 200) == 204, rounded to the slab class.
+    assert c.rx.cap() == std.bytes.Bytes.with_capacity(204u64).cap()
     assert c.rx.len() == expected.len() && c.rx.view_of().eq(expected.view_of())
 }
 

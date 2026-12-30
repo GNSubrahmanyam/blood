@@ -195,7 +195,7 @@ priv const RX_BODY_SNAP_MAX: u64 = SERVE_READ * 4;
 priv const RX_BODY_READ_MAX: u64 = 262_144;
 
 /// Per-request bookkeeping: answered count, head gate, active incremental
-/// `ChunkedDecoder` snapshot and body-stream flags. Keeps `Conn` at 128 bytes.
+/// `ChunkedDecoder` snapshot and body-stream flags. Keeps `Conn` at 112 bytes.
 @derive(Copy)
 priv struct ReqState {
     priv count: u32 = 0,
