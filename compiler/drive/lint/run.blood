@@ -883,6 +883,18 @@ priv fn lint_k2_group_file_namespaces(keys: [LintFileNsKey]) -> Vec<blood.lint.F
     out
 }
 
+priv fn lint_k2_ns_decl_eligible(
+    d: V2Decl,
+    read: Qv2Read,
+    test_files: Set<str>,
+    cfg: blood.lint.LintConfig,
+) -> bool {
+    if d.is_test || !d.has_text || d.path == "" { return false }
+    if read.mounted_std && d.path.starts_with("std/") { return false }
+    if test_files.contains(d.path) { return false }
+    blood.lint.is_namespace_path_file(cfg, d.path)
+}
+
 /// Evaluates `multi_namespace_file` and `mixed_namespace_dir` purely from the admitted declaration
 /// catalog (`read.decls`) and per-item `read.sites` span contexts, with no post-admission disk
 /// reads. `ns_paths` is `.None` for bare lint and `.Some(paths)` for explicit file, directory, or
@@ -901,13 +913,18 @@ priv fn lint_k2_append_namespace_path(
     let want_mixed = !blood.lint.LintConfig.is_allowed(cfg, .MixedNamespaceDir)
     if !want_multi && !want_mixed { return }
 
+    // Exclude files owned by explicit `.Test` manifest batches (whose helper declarations carry
+    // `V2Decl.is_test == false` and need not use a `*_tests.blood` filename).
+    let test_files = Set.new<str>()
+    for mf in read.program.files.view_of() {
+        if mf.is_test { let _ = test_files.insert(mf.path.clone()) }
+    }
+
     let selected_map: std.BTreeMap<LintFileNsKey, LintNsAnchor> = std.BTreeMap.new()
     let touched_dirs = Set.new<str>()
     for d in read.decls.view_of() {
-        if d.is_test || !d.has_text || d.path == "" { continue }
-        if read.mounted_std && d.path.starts_with("std/") { continue }
         if ns_paths is .Some(wanted) && !wanted.contains(d.path) { continue }
-        if !blood.lint.is_namespace_path_file(cfg, d.path) { continue }
+        if !lint_k2_ns_decl_eligible(d, read, test_files, cfg) { continue }
         let ns = blood.lint.normalize_namespace_label(d.lexical)
         let key = LintFileNsKey { path: d.path.clone(), ns }
         let byte_lo: u64 = match read.sites.anchors.get_cloned(d.lineage) {
@@ -936,11 +953,9 @@ priv fn lint_k2_append_namespace_path(
     let peer_facts: Vec<blood.lint.FileNamespaceFacts> = if want_mixed && ns_paths is .Some(wanted) {
         let peer_map: std.BTreeMap<LintFileNsKey, u8> = std.BTreeMap.new()
         for d in read.decls.view_of() {
-            if d.is_test || !d.has_text || d.path == "" { continue }
-            if read.mounted_std && d.path.starts_with("std/") { continue }
             if wanted.contains(d.path) { continue }
             if !touched_dirs.contains(std.path.parent(d.path) ?? "") { continue }
-            if !blood.lint.is_namespace_path_file(cfg, d.path) { continue }
+            if !lint_k2_ns_decl_eligible(d, read, test_files, cfg) { continue }
             let ns = blood.lint.normalize_namespace_label(d.lexical)
             peer_map.insert(LintFileNsKey { path: d.path.clone(), ns }, 1u8)
         }
