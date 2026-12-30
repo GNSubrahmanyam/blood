@@ -481,8 +481,67 @@ priv fn run_scopes(cfg: RunConfig, stores: StorePair, scopes: [str]) -> Vec<Scop
     results
 }
 
-/// Validates `BLOOD_STD_STORE=0`, provisions canonical isolated stores via `TempDir` when not
-/// supplied, and compares every scope in order. Returns `.Err(msg)` only on setup failures.
+priv fn resolve_store_path(path: str, label: str) -> Result<str, str> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.resolve(path)?) } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot resolve ${label} '${path}': ${kind}"),
+    }
+}
+
+/// Ensures a resolved store directory exists (unless `frozen`) and returns its `FileId`, failing
+/// closed on non-directories, I/O errors, or filesystems without directory identity.
+priv fn establish_store_id(
+    path: str, label: str, frozen: bool,
+) -> Result<std.sys.FileId, str> needs { std.sys.Fs } {
+    let st: std.sys.Stat = try {
+        try { std.sys.Fs.stat(path)? } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } if !frozen => {
+                if (try std.path.parent_in(std.path.host_flavor(), path)) is .Ok(parent) {
+                    std.sys.Fs.make_dir_all(parent)?
+                }
+                if (try std.sys.Fs.create_dir_mode(path, 448u32)) is .Err(e)
+                    && !(e.kind is std.sys.IoKind.Exists)
+                {
+                    fail e
+                }
+                std.sys.Fs.stat(path)?
+            },
+            e => fail e,
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot prepare ${label} '${path}': ${kind}"),
+    }
+    if !(st.kind is .Dir) { return .Err("${label} '${path}' is not a directory") }
+    match st.file_id() {
+        .Some(id) => .Ok(id),
+        .None => .Err("cannot determine directory identity for ${label} '${path}'"),
+    }
+}
+
+/// Resolves caller-supplied stores via `Fs.resolve` (rejecting missing components before `..`),
+/// establishes both directories when not `--frozen`, and rejects equal paths or equal `FileId`s
+/// (catching symlink and case-insensitive aliases before either compiler spawns).
+priv fn prepare_supplied_stores(pair: StorePair, frozen: bool) -> Result<StorePair, str>
+    needs { std.sys.Fs }
+{
+    let base_db: str = match resolve_store_path(pair.base_db, "--base-db") {
+        .Ok(s) => s, .Err(e) => return .Err(e),
+    }
+    let cand_db: str = match resolve_store_path(pair.cand_db, "--cand-db") {
+        .Ok(s) => s, .Err(e) => return .Err(e),
+    }
+    if base_db == cand_db { return .Err("--base-db and --cand-db must differ") }
+    let bid: std.sys.FileId = match establish_store_id(base_db, "--base-db", frozen) {
+        .Ok(id) => id, .Err(e) => return .Err(e),
+    }
+    let cid: std.sys.FileId = match establish_store_id(cand_db, "--cand-db", frozen) {
+        .Ok(id) => id, .Err(e) => return .Err(e),
+    }
+    if bid == cid { return .Err("--base-db and --cand-db must differ") }
+    .Ok(StorePair { base_db, cand_db })
+}
+
+/// Validates `BLOOD_STD_STORE=0`, verifies or provisions canonical isolated stores, and compares
+/// every scope in order. Returns `.Err(msg)` only on setup failures.
 priv fn run_shadow(cfg: RunConfig, scopes: [str]) -> Result<ShadowReport, str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
@@ -490,7 +549,10 @@ priv fn run_shadow(cfg: RunConfig, scopes: [str]) -> Result<ShadowReport, str>
         return .Err("BLOOD_STD_STORE=0 must be set in the environment")
     }
     let results: Vec<ScopeResult> = match cfg.stores {
-        .Some(pair) => run_scopes(cfg, pair, scopes),
+        .Some(pair) => match prepare_supplied_stores(pair, cfg.frozen) {
+            .Ok(stores) => run_scopes(cfg, stores, scopes),
+            .Err(why) => return .Err(why),
+        },
         .None => {
             let tmp: std.r#test.TempDir = try {
                 std.r#test.TempDir.with_prefix("own-shadow")?

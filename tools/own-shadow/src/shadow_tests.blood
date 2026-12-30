@@ -154,6 +154,30 @@ priv layer FixedCwdFs(cwd: str): std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
+/// Models a case-insensitive volume for one missing-leaf pair: `resolve` preserves each spelling
+/// while `create_dir_mode` and `stat` map `alias_path` onto `target_path`.
+priv layer AliasDirFs(alias_path: str, target_path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        let p: str = if path == alias_path { target_path.clone() } else { path.clone() }
+        std.sys.Fs.create_dir_mode(p, mode)?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let p: str = if path == alias_path { target_path.clone() } else { path.clone() }
+        std.sys.Fs.stat(p)?
+    }
+    ..
+}
+
+priv layer NoFileIdFs: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        st.inode = 0u64
+        st.inode_hi = 0u64
+        st
+    }
+    ..
+}
+
 test "run_shadow gates BLOOD_STD_STORE=0, narrows via --frozen, and cleans scratch stores" {
     let ok_env = std.sys.EnvMap.from([("BLOOD_STD_STORE", "0"), ("TMPDIR", "/tmp")])?
     let sealed_env = std.sys.EnvMap.from([("BLOOD_STD_STORE", "/sealed")])?
@@ -230,6 +254,7 @@ test "CLI validates flags, scopes, path anchoring, and --json output" {
             assert resolve_path_in(.Windows, abs, "--base", true) == .Ok("C:\\b.exe")
         }
         std.sys.Fs.make_dir_all("/tmp/db")?
+        std.sys.Fs.symlink(".", "/tmp/link")?
         let rel_tmp = std.sys.EnvMap.from([("BLOOD_STD_STORE", "0"), ("TMPDIR", "reltmp")])?
         provide { ForbidSpawn } {
             let only_base: Vec<std.bytes.Bytes> = [
@@ -241,6 +266,24 @@ test "CLI validates flags, scopes, path anchoring, and --json output" {
             assert run_cli(["--base-db", "/tmp/db", "--cand-db", "/tmp/db/."]) == 2u8
             assert run_cli(["--base-db", "/tmp/new", "--cand-db", "/tmp/./new"]) == 2u8
             assert run_cli(["--base-db", "/tmp/new", "--cand-db", "/tmp/db/../new"]) == 2u8
+            assert run_cli(["--base-db", "/tmp/new", "--cand-db", "/tmp/link/new"]) == 2u8
+            assert run_cli(["--base-db", "/tmp/new", "--cand-db", "/tmp/new/../link/new"]) == 2u8
+            assert run_cli(["--base-db", "/tmp/db", "--cand-db", "/tmp/missing/../other"]) == 2u8
+            assert !std.sys.Fs.exists("/tmp/new")?
+            // Missing stores under --frozen are rejected without creating directories.
+            assert run_cli(["--frozen", "--base-db", "/tmp/fa", "--cand-db", "/tmp/fb"]) == 2u8
+            assert !std.sys.Fs.exists("/tmp/fa")? && !std.sys.Fs.exists("/tmp/fb")?
+            // Missing-leaf alias on a case-insensitive volume is caught via FileId after creation.
+            let ci_rc = provide { AliasDirFs("/tmp/OWN-NEW", "/tmp/own-new") } {
+                run_cli(["--base-db", "/tmp/own-new", "--cand-db", "/tmp/OWN-NEW"])
+            }
+            assert ci_rc == 2u8
+            // Missing directory FileId fails closed instead of assuming distinct stores.
+            std.sys.Fs.make_dir_all("/tmp/db2")?
+            let no_id_rc = provide { NoFileIdFs } {
+                run_cli(["--base-db", "/tmp/db", "--cand-db", "/tmp/db2"])
+            }
+            assert no_id_rc == 2u8
             assert run_cli(["--frozen"]) == 2u8
             assert run_cli(["--max-diffs", "0"]) == 2u8
             assert run_cli(["--timeout", "0"]) == 2u8
@@ -259,6 +302,7 @@ test "CLI validates flags, scopes, path anchoring, and --json output" {
             assert r.schema == "own-shadow.v1" && r.exit_code == 0u8
             assert r.scopes.len() == 1u64 && r.scopes[0].scope == "std/"
             assert r.scopes[0].verdict is .Match
+            assert run_cli(["--base-db", "/tmp/p/a", "--cand-db", "/tmp/p/b", "std/"]) == 0u8
         }
     }
 }
