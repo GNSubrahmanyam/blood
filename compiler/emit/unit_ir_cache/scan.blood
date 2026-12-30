@@ -15,6 +15,7 @@ priv fn emit_scan_decode_one(
 ) -> CachedUnitScan fails { EmitFault } {
     // With no runtime marker rewritten, `dec` holds the body and type table exactly as decoded, so
     // the body marks read it instead of decoding `cu.unit` a second time.
+    if cu.is_lazy() { fail EmitFault.BodyGap { item: "#${cu.content.a}", reason: "unmaterialized lazy unit body in scan decode" } }
     let (dec, rewrote) = emit_decode_unit_raw_consts_tracked(cu.unit, refs.clone(), rt_by_name, const_u8)?
     let wops: u64 = 0u64
     let calls: Vec<(blood.link.UnitId, u64)> = []
@@ -232,10 +233,72 @@ priv struct ScanRows {
     prior: Option<ScanPriorDiff> = Option.None
 }
 
-/// The first half of a scan: every unit keyed and its signature-row callee
-/// resolved ([[emit_scan_keys]]), every key `loaded.rows` answers taken from it, and the rest
-/// decoded ([[emit_scan_decode_misses]]). `cache` only decides which units need their body resolved.
-priv fn emit_scan_rows(
+/// Like [[emit_scan_flags_saved_with]], materializing only scan-miss and `RT_IR_CALLED_HOOKS`
+/// lazy unit bodies from `prog`'s `CloseBodyStore` before decoding and target-dead seeding.
+priv fn emit_scan_flags_saved_lazy(
+    move loaded: ScanLoadedTable,
+    mut prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    collect_leaves: bool,
+    emitter: compiler.UnitEmitterId,
+    workers: u64,
+    mut cache: Map<blood.link.UnitId, ResolvedCallee>,
+    keep: bool,
+    objs_dir: str,
+    path: str,
+) -> ScanOutcome needs { std.os.Libc } fails { EmitFault } {
+    if !prog.has_body_store() {
+        return emit_scan_flags_saved_with(
+            move loaded, prog, const_by_hash, collect_leaves, emitter, workers, mut cache,
+            keep, objs_dir, path,
+        )?
+    }
+    let prior_meta: Option<ScanLoadedMeta> = if keep { loaded.meta } else { Option.None }
+    let ScanProbe { rows, sigs, all_refs, all_refs_keys, misses, key_deps, prior, w_n } =
+        emit_scan_probe_rows(
+            ScanLoadedTable { rows: move loaded.rows, meta: prior_meta },
+            prog, const_by_hash, collect_leaves, emitter, workers, cache,
+        )?
+    let n = prog.units.len()
+    let n_misses = misses.len()
+    if n_misses > 0u64 {
+        let miss_idxs: Vec<u64> = [m.idx for m in misses]
+        emit_materialize_bundle_indices(mut prog, miss_idxs.view_of())?
+    }
+    emit_scan_decode_misses(prog, all_refs, key_deps, misses, collect_leaves, w_n, mut rows)?
+    if keep && n_misses > 0u64 {
+        emit_scan_persist_rows(objs_dir, path, rows, move prior)
+    }
+    // `TargetDeadWalk.seed_roots` reads `f.target_mask` for `RT_IR_CALLED_HOOKS` exports.
+    let hook_idxs: Vec<u64> = []
+    for i in 0..rows.len() {
+        if i < n && prog.units[i].is_lazy() &&
+            rows[i].target_reach.export_name is .Some(cname) &&
+            std_archive_is_rt_hook_name(cname)
+        {
+            hook_idxs.push(i)
+        }
+    }
+    if !hook_idxs.is_empty() {
+        emit_materialize_bundle_indices(mut prog, hook_idxs.view_of())?
+    }
+    let rs = ScanRows { rows, sigs, all_refs, all_refs_keys, hits: n - n_misses, misses: n_misses }
+    emit_scan_merge(prog, collect_leaves, move rs, mut cache)?
+}
+
+priv struct ScanProbe {
+    rows: Vec<CachedUnitScan>
+    sigs: Vec<ScanSigAnswer>
+    all_refs: Vec<Vec<Option<blood.link.DefRef>>>
+    all_refs_keys: Vec<blood.Hash>
+    misses: Vec<ScanMissMeta>
+    key_deps: ScanKeyDeps
+    prior: Option<ScanPriorDiff>
+    w_n: u64
+}
+
+/// Keys every unit ([[emit_scan_keys]]) and probes `loaded.rows` without decoding any miss body.
+priv fn emit_scan_probe_rows(
     move loaded: ScanLoadedTable,
     prog: blood.query.ClosedBundle,
     const_by_hash: Map<blood.Hash, blood.link.UnitId>,
@@ -243,7 +306,7 @@ priv fn emit_scan_rows(
     emitter: compiler.UnitEmitterId,
     workers: u64,
     cache: Map<blood.link.UnitId, ResolvedCallee>,
-) -> ScanRows fails { EmitFault } {
+) -> ScanProbe fails { EmitFault } {
     let ScanLoadedTable { rows: held, meta: prior_meta } = move loaded
     let n = prog.units.len()
     let w_n: u64 = if workers < 1u64 { 1u64 } else if workers > CHUNK_JOBS_MAX { CHUNK_JOBS_MAX } else { workers }
@@ -295,6 +358,25 @@ priv fn emit_scan_rows(
     // Release unused cached rows before decoding cold misses; keep `key_deps` until misses finish
     // so they refill constant/alloc-tag slices into per-worker scratch.
     held = Map.new<blood.Hash, CachedUnitScan>()
+    ScanProbe { rows, sigs, all_refs, all_refs_keys, misses, key_deps, prior, w_n }
+}
+
+/// The first half of a scan: every unit keyed and its signature-row callee
+/// resolved ([[emit_scan_keys]]), every key `loaded.rows` answers taken from it, and the rest
+/// decoded ([[emit_scan_decode_misses]]). `cache` only decides which units need their body resolved.
+priv fn emit_scan_rows(
+    move loaded: ScanLoadedTable,
+    prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    collect_leaves: bool,
+    emitter: compiler.UnitEmitterId,
+    workers: u64,
+    cache: Map<blood.link.UnitId, ResolvedCallee>,
+) -> ScanRows fails { EmitFault } {
+    let n = prog.units.len()
+    let ScanProbe { rows, sigs, all_refs, all_refs_keys, misses, key_deps, prior, w_n } =
+        emit_scan_probe_rows(move loaded, prog, const_by_hash, collect_leaves, emitter, workers, cache)?
+    let n_misses = misses.len()
     emit_scan_decode_misses(prog, all_refs, key_deps, misses, collect_leaves, w_n, mut rows)?
     ScanRows { rows, sigs, all_refs, all_refs_keys, hits: n - n_misses, misses: n_misses, prior }
 }
