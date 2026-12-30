@@ -59,6 +59,7 @@ Idempotent passes:
 | `callable-type` | Pipe closure types to `A -> R`; drops extra 1-param parens |
 | `attribute-syntax` | `=`-keyed attr args to `:`; drops empty `@attr()` parens |
 | `drop-batches` | Drops default-equivalent `batches:` in `package.blood` (else refuses; batch) |
+| `default-ffi-symbol` | Drops matching FFI `= "name"` and `("name")` |
 
 `strip-priv` is disabled (reserved, idempotent; not in `--list`, exits 2).
 
