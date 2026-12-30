@@ -30,7 +30,7 @@ pub const STD_BOX_ORIGIN: NominalOrigin = NominalOrigin { a: 0x51d3c8f6141f8595,
 pub const STD_NON_EMPTY_VEC_ORIGIN: NominalOrigin = NominalOrigin { a: 0x3eca5eda941c4f77, b: 0xec50a777eecc6c34 }
 
 /// `std.bytes.Bytes`'s nominal origin: authenticates `Bytes` for slice auto-borrow and
-/// `extern` out-sink checking across both the two-field and `Vec<u8>`-backed layouts.
+/// `extern` out-sink checking.
 pub const STD_BYTES_ORIGIN: NominalOrigin = NominalOrigin {
     a: 0x1a01a905cdffd750,
     b: 0xff0d9b1366fccfcf,

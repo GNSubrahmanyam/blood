@@ -408,64 +408,26 @@ priv fn rt_tramp_utf8(m: compiler.BirModule, target: u32, j: u64) -> bool {
 pub fn rt_nominal_string_pool(nominals: Map<LayoutId, NominalLayout>, id: LayoutId) -> bool {
     let .Some(nom) = nominals.get_view(id) else { return true }
     let NominalLayout.Struct { fields, types, defs, repr, align, .. } = nom else { return false }
-    if !(repr is compiler.BirRepr.Default || repr is compiler.BirRepr.C { .. } || repr is compiler.BirRepr.Transparent) || align != 0 { return false }
-    if fields.len() != 1 || fields[0].align != 0 || fields[0].ty.to_u64() >= types.len() { return false }
-    let compiler.BirTypeNode.Struct { def } = types[fields[0].ty.to_u64()] else { return false }
+    let .Some(def) = compiler.c_string_pool_inner_def(repr, align, fields, types) else {
+        return false
+    }
     if def.to_u64() >= defs.len() { return false }
     let .Some(inner) = nominals.get_view(defs[def.to_u64()]) else { return true }
     rt_nominal_bytes(nominals, inner)
 }
 
-/// Whether `types[ty]` is `buf<u8>`.
-priv fn rt_is_buf_u8(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
-    let i = ty.to_u64()
-    i < types.len()
-        && types[i] is compiler.BirTypeNode.Buf { elem }
-        && elem.to_u64() < types.len()
-        && types[elem.to_u64()] is compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 }
-}
-
-/// Whether `nom` matches an unaligned non-linear `Vec<u8>` wrapper (excluding `std.Box<u8>` and
-/// `std.NonEmptyVec<u8>`), mirroring `compiler.bytes_struct_len_offset`.
-priv fn rt_nominal_vec_u8(nom: NominalLayout) -> bool {
-    let NominalLayout.Struct {
-        fields, field_ranges, types, repr, align, linear, interior_mut, copy, ..
-    } = nom else { return false }
-    if linear || align != 0 || !(repr is .Default | .C | .Transparent) { return false }
-    if fields.len() != 1 || fields[0].align != 0 { return false }
-    if !rt_is_buf_u8(types, fields[0].ty) { return false }
-    if compiler.is_std_box_struct(fields, field_ranges, types) { return false }
-    if field_ranges.len() == 1 && field_ranges[0] is .Some {
-        let row = compiler.BirStructDef {
-            def: 0, fields: fields.clone(), field_ranges: field_ranges.clone(),
-            repr, align, linear, interior_mut, copy,
-        }
-        if compiler.is_std_non_empty_vec_struct(row, types) { return false }
-    }
-    true
-}
-
-/// `compiler.is_bytes_struct` over a layout: unaligned `{ buf<u8>, u64 }` or `{ Vec<u8> }`.
-/// A missing inner `Vec<u8>` layout answers true so the UTF-8 helper stays bound.
+/// `compiler.is_bytes_struct` over a layout: unaligned `{ Vec<u8> }`. A missing inner `Vec<u8>`
+/// layout answers true so the UTF-8 helper stays bound.
 priv fn rt_nominal_bytes(nominals: Map<LayoutId, NominalLayout>, nom: NominalLayout) -> bool {
     let NominalLayout.Struct { fields, types, defs, repr, align, .. } = nom else { return false }
-    if !(repr is .Default | .C) || align != 0 { return false }
-    if fields.len() == 2 {
-        if fields[0].align != 0 || fields[1].align != 0 { return false }
-        let li = fields[1].ty.to_u64()
-        return rt_is_buf_u8(types, fields[0].ty)
-            && li < types.len()
-            && types[li] is compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 }
-    }
-    if fields.len() == 1 && fields[0].align == 0 {
-        let fi = fields[0].ty.to_u64()
-        if fi >= types.len() { return false }
-        let compiler.BirTypeNode.Struct { def } = types[fi] else { return false }
-        if def.to_u64() >= defs.len() { return false }
-        let .Some(vec_nom) = nominals.get_view(defs[def.to_u64()]) else { return true }
-        return rt_nominal_vec_u8(vec_nom)
-    }
-    false
+    let .Some(def) = compiler.c_bytes_inner_def(repr, align, fields, types) else { return false }
+    if def.to_u64() >= defs.len() { return false }
+    let .Some(vec_nom) = nominals.get_view(defs[def.to_u64()]) else { return true }
+    let NominalLayout.Struct {
+        fields: vf, field_ranges, types: vt, repr: vr, align: va, linear, interior_mut, copy, ..
+    } = vec_nom else { return false }
+    let attrs = compiler.BirStructAttrs { repr: vr, align: va, linear, interior_mut, copy }
+    compiler.is_bytes_vec_row(attrs, vf, field_ranges, vt)
 }
 
 /// `rt_op_utf8_bits` over a decoded unit, for any op: `types` and `refs` are the unit's own type

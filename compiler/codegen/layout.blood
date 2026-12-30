@@ -102,11 +102,6 @@ pub const RT_BUF_GUARD_BYTES: u64 = std.rt.BUF_GUARD_BYTES
 /// length offset of `Vec<u8>`-backed `std.bytes.Bytes` and `std.ffi.StringPool`.
 pub const BUF_LEN_OFFSET: u64 = 8u64
 
-/// Byte offset of the `u64` length field inside the two-field `{ buf<u8>, u64 }` layout of
-/// `std.bytes.Bytes` (`std/bytes.blood`) and its single-field wrapper `std.ffi.StringPool`
-/// (`std/ffi/sink.blood`), directly after the 24-byte `buf<u8>` header.
-pub const BYTES_LEN_OFFSET: u64 = 24u64
-
 /// Inline-string (SSO) tag layout in the 24-byte `str` cell (`{ ptr, i64, i64 }`), derived from
 /// `std.rt.SSO_CEIL` (`(0x80 | 32) << 56`, `std/rt_str.blood`): byte `SSO_MAX_LEN` holds
 /// `SSO_TAG_BASE | len` with `len` in the low 5 bits (`0..=SSO_MAX_LEN`).

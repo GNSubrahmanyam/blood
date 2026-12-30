@@ -508,14 +508,11 @@ priv fn coerce_str_to_view(env: Env, mut s: State, value: u32, view_ty: blood.Ty
 priv enum SliceMode { View, Mut }
 
 @derive(Copy)
-priv enum NamedSlice { Vec, BytesPair, BytesVec { vec_ty: blood.TyId } }
+priv enum NamedSlice { Vec, BytesVec { vec_ty: blood.TyId } }
 
-priv enum BytesLayout { Pair, Vec { vec_slot: blood.SlotPath } }
-
-/// Auto-borrow a `Vec<T>` or `std.bytes.Bytes` (two-field `{ buf<u8>, u64 }` or `Vec<u8>`-backed)
-/// as `[T]` or `mut [T]`. `View` lends the backing buffer directly from pure places and spills a
-/// temporary into a view local; `Mut` settles the lent place and holds its descriptor in a `mut`
-/// local.
+/// Auto-borrow a `Vec<T>` or `std.bytes.Bytes` (`{ std.Vec<u8> }`) as `[T]` or `mut [T]`. `View`
+/// lends the backing buffer directly from pure places and spills a temporary into a view local;
+/// `Mut` settles the lent place and holds its descriptor in a `mut` local.
 priv fn coerce_named_slice(env: Env, mut s: State, mode: SliceMode, kind: NamedSlice, value: u32, named_ty: blood.TyId, elem_ty: blood.TyId, slice_ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     if mode is SliceMode.Mut && !coerce_settle_mut(env, mut s, value)? { return value }
     let word = index_ty(mut s, site(origin))?
@@ -523,18 +520,8 @@ priv fn coerce_named_slice(env: Env, mut s: State, mode: SliceMode, kind: NamedS
     let zero = v_lit(mut s, 0, word, origin)?
     if mode is SliceMode.View {
         let Option.Some((local, path)) = coerce_hold_view(env, mut s, value, named_ty)? else { return v_dead(mut s, slice_ty, origin) }
-        match kind {
-            .BytesPair => {
-                path.push(VStep.Field { index: 0, ty: buf_ty })
-                let data = v_local_use(mut s, local, path.clone(), buf_ty, origin)
-                path[path.len() - 1] = VStep.Field { index: 1, ty: word }
-                let len = v_local_use(mut s, local, move path, word, origin)
-                return v_intrinsic_vals(
-                    env, mut s, "buf_slice", [data, zero, len], [], slice_ty, origin,
-                )?
-            }
-            .BytesVec { vec_ty } => path.push(VStep.Field { index: 0, ty: vec_ty })
-            .Vec => ()
+        if kind is .BytesVec { vec_ty } {
+            path.push(VStep.Field { index: 0, ty: vec_ty })
         }
         path.push(VStep.Field { index: 0, ty: buf_ty })
         let bu1 = v_local_use(mut s, local, path.clone(), buf_ty, origin)
@@ -543,23 +530,8 @@ priv fn coerce_named_slice(env: Env, mut s: State, mode: SliceMode, kind: NamedS
         return v_intrinsic_vals(env, mut s, "buf_slice", [bu2, zero, len], [], slice_ty, origin)?
     }
     let base = match kind {
-        .BytesPair => {
-            let len_step = VStep.Field { index: 1, ty: word }
-            let len_place = agg_project(mut s, value, len_step, word, origin)
-            let Option.Some(len_tmp) = v_value(env, mut s, len_place)? else {
-                return v_dead(mut s, slice_ty, origin)
-            }
-            let len = v_temp(mut s, len_tmp, word, origin)
-            let data_step = VStep.Field { index: 0, ty: buf_ty }
-            let data = agg_project(mut s, value, data_step, buf_ty, origin)
-            let out = v_intrinsic_vals(
-                env, mut s, "buf_slice_mut", [data, zero, len], [], slice_ty, origin,
-            )?
-            return coerce_mut_slice_local(env, mut s, out, slice_ty, origin)?
-        }
         .BytesVec { vec_ty } => {
-            let vec_step = VStep.Field { index: 0, ty: vec_ty }
-            agg_project(mut s, value, vec_step, vec_ty, origin)
+            agg_project(mut s, value, VStep.Field { index: 0, ty: vec_ty }, vec_ty, origin)
         }
         .Vec => value
     }
@@ -579,61 +551,35 @@ priv fn is_u8_ty(types: blood.Types, t: blood.TyId) -> bool {
     i < types.nodes.len() && types.nodes[i] is blood.TyNode.Int { signed: false, bits: 8 }
 }
 
-/// `std.bytes.Bytes` by layout: `{ buf<u8>, u64 }` or single-field `{ std.Vec<u8> }`.
-priv fn std_bytes_layout(
-    env: Env, slot: blood.SlotPath, sig: blood.Sig, fields: Vec<blood.SigField>, at: blood.Site,
-) -> Option<BytesLayout> fails { blood.Unsupported } {
-    if sig.generics.len() != 0 { return .None }
-    if fields.len() == 2 {
-        let d_idx = blood.Ordinal.index(fields[0].ty)
-        let l_idx = blood.Ordinal.index(fields[1].ty)
-        if d_idx >= sig.types.nodes.len() || l_idx >= sig.types.nodes.len() { return .None }
-        let data_ok = sig.types.nodes[d_idx] is blood.TyNode.Buf { elem }
-            && is_u8_ty(sig.types, elem)
-        let len_ok = sig.types.nodes[l_idx] is blood.TyNode.Int { signed: false, bits: 64 }
-        return if data_ok && len_ok { .Some(.Pair) } else { .None }
-    }
-    if fields.len() == 1 {
-        let .Some(vr) = std_vec_ret_in(env, sig, slot, fields[0].ty, at)? else { return .None }
-        if is_u8_ty(sig.types, vr.elem) { return .Some(.Vec { vec_slot: vr.slot }) }
-    }
-    .None
-}
-
-priv fn std_bytes_sig(
-    env: Env, slot: blood.SlotPath, sig: blood.Sig, args: Vec<blood.TyId>, at: blood.Site,
-) -> Option<BytesLayout> fails { blood.Unsupported } {
-    let blood.SigNode.Struct { origin, fields, ownership, .. } = sig.node else { return .None }
-    if ownership.is_linear() || args.len() != 0 { return .None }
-    if origin != blood.STD_BYTES_ORIGIN || !std_backing_vouched(env, slot) { return .None }
-    std_bytes_layout(env, slot, sig, fields, at)?
-}
-
-priv fn std_bytes_layout_in(
+/// `std.bytes.Bytes` by origin, trust, and single-field `{ std.Vec<u8> }` layout, returning the
+/// inner `std.Vec` slot path.
+priv fn std_bytes_vec_slot_in(
     env: Env, types: blood.Types, nominal: blood.TyId, at: blood.Site,
-) -> Option<BytesLayout> fails { blood.Unsupported } {
+) -> Option<blood.SlotPath> fails { blood.Unsupported } {
     let idx = blood.Ordinal.index(nominal)
     if idx >= types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
     let blood.TyNode.Named { slot, args } = types.nodes[idx] else { return .None }
     if args.len() != 0 { return .None }
-    std_bytes_sig(env, slot, nominal_sig_view(env, slot, at)?, args, at)?
+    let sig = nominal_sig_view(env, slot, at)?
+    let blood.SigNode.Struct { origin, fields, ownership, .. } = sig.node else { return .None }
+    if ownership.is_linear() || sig.generics.len() != 0 || fields.len() != 1 { return .None }
+    if origin != blood.STD_BYTES_ORIGIN || !std_backing_vouched(env, slot) { return .None }
+    let .Some(vr) = std_vec_ret_in(env, sig, slot, fields[0].ty, at)? else { return .None }
+    if is_u8_ty(sig.types, vr.elem) { .Some(vr.slot) } else { .None }
 }
 
 priv fn std_bytes_slice_kind(
     env: Env, mut s: State, nominal: blood.TyId, byte_ty: blood.TyId, at: blood.Site,
 ) -> Option<NamedSlice> fails { blood.Unsupported } {
-    let .Some(layout) = std_bytes_layout_in(env, s.b.g.types, nominal, at)? else { return .None }
-    match layout {
-        .Pair => .Some(.BytesPair)
-        .Vec { vec_slot } => {
-            let vec_ty = ty(mut s, blood.TyNode.Named { slot: vec_slot, args: [byte_ty] }, at)?
-            .Some(.BytesVec { vec_ty })
-        }
+    let .Some(vec_slot) = std_bytes_vec_slot_in(env, s.b.g.types, nominal, at)? else {
+        return .None
     }
+    let vec_ty = ty(mut s, blood.TyNode.Named { slot: vec_slot, args: [byte_ty] }, at)?
+    .Some(.BytesVec { vec_ty })
 }
 
 pub fn std_bytes_in(env: Env, types: blood.Types, nominal: blood.TyId, at: blood.Site) -> bool fails { blood.Unsupported } {
-    std_bytes_layout_in(env, types, nominal, at)? is .Some
+    std_bytes_vec_slot_in(env, types, nominal, at)? is .Some
 }
 
 pub fn std_bytes(env: Env, s: State, nominal: blood.TyId, at: blood.Site) -> bool fails { blood.Unsupported } {

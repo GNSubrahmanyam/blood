@@ -210,12 +210,20 @@ test "std.rt.arena_release is a non-host runtime root tied to RtNeed.Arena" {
 /// 6 str and 7 view str. op is that function's only instruction.
 pub fn utf8_module(arg_ty: u32, op: compiler.BirOp) -> compiler.BirModule {
     let m = args_module(op)
-    m.types = [compiler.BirTypeNode.Unit, compiler.ty_scalar(compiler.BirScalar.U8), compiler.ty_scalar(compiler.BirScalar.U64), compiler.BirTypeNode.Buf { elem: 1 }, compiler.BirTypeNode.Struct { def: 0 }, compiler.BirTypeNode.Struct { def: 1 }, compiler.BirTypeNode.Str, compiler.BirTypeNode.View { elem: 6 }]
+    m.types = [
+        .Unit, compiler.ty_scalar(.U8), compiler.ty_scalar(.U64), .Buf { elem: 1 },
+        .Struct { def: 0 }, .Struct { def: 1 }, .Str, .View { elem: 6 }, .Struct { def: 2 },
+    ]
     m.structs = [
-        compiler.BirStructDef { def: 0, fields: [compiler.BirField { name: "data", ty: 3, align: 0 }, compiler.BirField { name: "len", ty: 2, align: 0 }], field_ranges: [], repr: compiler.BirRepr.Default, align: 0 },
+        compiler.BirStructDef {
+            def: 2, fields: [compiler.BirField { name: "items", ty: 3 }], field_ranges: [],
+        },
+        compiler.BirStructDef {
+            def: 0, fields: [compiler.BirField { name: "v", ty: 8 }], field_ranges: [],
+        },
         compiler.BirStructDef { def: 1, fields: [compiler.BirField { name: "bytes", ty: 4, align: 0 }], field_ranges: [], repr: compiler.BirRepr.Default, align: 0 },
     ]
-    m.struct_order = [0, 1]
+    m.struct_order = [2, 0, 1]
     let f = m.functions[0].function.clone()
     f.slots = [compiler.BirSlot { id: 0, name: "sink", ty: arg_ty, kind: compiler.BirSlotKind.ParamInout }]
     m.functions[0].function = f
@@ -297,6 +305,15 @@ test "rt_nominal_string_pool handles Vec<u8>-backed Bytes and missing or exclude
         defs: [],
     })
     assert !rt_nominal_string_pool(noms, pool_id)
+
+    let pair_fs: Vec<compiler.BirField> = [
+        compiler.BirField { name: "data", ty: 2 }, compiler.BirField { name: "len", ty: 1 },
+    ]
+    noms.insert(bytes_id, NominalLayout.Struct {
+        id: bytes_id, fields: pair_fs, field_ranges: [], defs: [],
+        types: [compiler.ty_scalar(.U8), compiler.ty_scalar(.U64), .Buf { elem: 0 }],
+    })
+    assert !rt_nominal_string_pool(noms, pool_id)
 }
 
 test "a C callback whose closure reads a view str needs the same UTF-8 validator" {
@@ -317,7 +334,15 @@ test "a C callback whose closure reads a view str needs the same UTF-8 validator
 /// `cb_types`.
 priv fn utf8_unit_env(bytes_id: LayoutId, pool_id: LayoutId, cb_id: UnitId, move cb_types: Vec<compiler.BirTypeNode>) -> DirectEmitEnv {
     let env = DirectEmitEnv {}
-    env.nominal_by_id.insert(bytes_id, NominalLayout.Struct { id: bytes_id, fields: [compiler.BirField { name: "data", ty: 2 }, compiler.BirField { name: "len", ty: 1 }], field_ranges: [], types: [compiler.ty_scalar(compiler.BirScalar.U8), compiler.ty_scalar(compiler.BirScalar.U64), compiler.BirTypeNode.Buf { elem: 0 }], defs: [] })
+    let vec_id = layout_id_content(blood.Hash { a: 10, b: 0, c: 0, d: 0 })
+    env.nominal_by_id.insert(vec_id, NominalLayout.Struct {
+        id: vec_id, fields: [compiler.BirField { name: "items", ty: 1 }], field_ranges: [],
+        types: [compiler.ty_scalar(.U8), .Buf { elem: 0 }], defs: [],
+    })
+    env.nominal_by_id.insert(bytes_id, NominalLayout.Struct {
+        id: bytes_id, fields: [compiler.BirField { name: "v", ty: 0 }], field_ranges: [],
+        types: [.Struct { def: 0 }], defs: [vec_id],
+    })
     env.nominal_by_id.insert(pool_id, NominalLayout.Struct { id: pool_id, fields: [compiler.BirField { name: "bytes", ty: 0 }], field_ranges: [], types: [compiler.BirTypeNode.Struct { def: 0 }], defs: [bytes_id] })
     env.callee_by_id.insert(cb_id, CalleeAbi {
         id: cb_id,

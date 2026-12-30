@@ -1914,100 +1914,52 @@ test "is_bytes_ty and is_string_pool_ty reject aligned or union layouts, and con
         BirTypeNode.Struct { def: 8u32 },             // 11: @repr(C) Bytes
         BirTypeNode.Struct { def: 9u32 },             // 12: @repr(transparent) StringPool
         BirTypeNode.Struct { def: 10u32 },            // 13: @align(16) field StringPool
+        .Buf { elem: 1u32 },                          // 14: buf<u64>
+        .Struct { def: 11u32 }, .Struct { def: 12u32 }, // 15: Vec<u8>, 16: Box<u8>
+        .Struct { def: 13u32 }, .Struct { def: 14u32 }, // 17: NonEmptyVec<u8>, 18: Vec<u64>
+        .Struct { def: 15u32 }, .Struct { def: 16u32 }, // 19: linear Vec<u8>, 20: depth-4
+        .Struct { def: 17u32 }, .Struct { def: 18u32 }, // 21: Bytes(Box), 22: Bytes(NonEmptyVec)
+        .Struct { def: 19u32 }, .Struct { def: 20u32 }, // 23: Bytes(Vec<u64>), 24: Bytes(lin Vec)
+        .Struct { def: 21u32 }, .Struct { def: 22u32 }, // 25: transparent Bytes, 26: {buf<u8>,u64}
     ]
-    let f_data = BirField { name: "data", ty: 2u32, align: 0u32 }
-    let f_len = BirField { name: "len", ty: 1u32, align: 0u32 }
-    let f_len_al = BirField { name: "len", ty: 1u32, align: 32u32 }
+    let fv: fn(u32) -> BirField = { ty => BirField { name: "v", ty, private: true } }
+    let f_v_al = BirField { name: "v", ty: 15u32, align: 32u32, private: true }
+    let c0 = BirRepr.C { nopad: false }
+    let box_r: Vec<Option<WrappingRange>> = [.Some(STD_BOX_FIELD_RANGE)]
+    let nev_r: Vec<Option<WrappingRange>> = [.Some(STD_NON_EMPTY_VEC_FIELD_RANGE)]
     m.structs = [
-        BirStructDef { def: 0u32, fields: [f_data.clone(), f_len.clone()], field_ranges: [Option.None, Option.None], repr: BirRepr.Default, align: 0u32 },
-        BirStructDef { def: 1u32, fields: [f_data.clone(), f_len_al], field_ranges: [Option.None, Option.None], repr: BirRepr.Default, align: 0u32 },
-        BirStructDef { def: 2u32, fields: [f_data.clone(), f_len.clone()], field_ranges: [Option.None, Option.None], repr: BirRepr.Default, align: 32u32 },
-        BirStructDef { def: 3u32, fields: [f_data.clone(), f_len.clone()], field_ranges: [Option.None, Option.None], repr: BirRepr.Union, align: 0u32 },
+        BirStructDef { def: 0u32, fields: [fv(15u32)], field_ranges: [.None] },
+        BirStructDef { def: 1u32, fields: [f_v_al], field_ranges: [.None] },
+        BirStructDef { def: 2u32, fields: [fv(15u32)], field_ranges: [.None], align: 32u32 },
+        BirStructDef { def: 3u32, fields: [fv(15u32)], field_ranges: [.None], repr: .Union },
         BirStructDef { def: 4u32, fields: [BirField { name: "bytes", ty: 3u32, align: 0u32 }], field_ranges: [Option.None], repr: BirRepr.Default, align: 0u32 },
         BirStructDef { def: 5u32, fields: [BirField { name: "bytes", ty: 3u32, align: 0u32 }], field_ranges: [Option.None], repr: BirRepr.Default, align: 32u32 },
         BirStructDef { def: 6u32, fields: [BirField { name: "bytes", ty: 3u32, align: 0u32 }], field_ranges: [Option.None], repr: BirRepr.Union, align: 0u32 },
         BirStructDef { def: 7u32, fields: [BirField { name: "bytes", ty: 4u32, align: 0u32 }], field_ranges: [Option.None], repr: BirRepr.Default, align: 0u32 },
-        BirStructDef { def: 8u32, fields: [f_data, f_len], field_ranges: [Option.None, Option.None], repr: BirRepr.C { nopad: false }, align: 0u32 },
+        BirStructDef { def: 8u32, fields: [fv(15u32)], field_ranges: [.None], repr: c0 },
         BirStructDef { def: 9u32, fields: [BirField { name: "bytes", ty: 3u32, align: 0u32 }], field_ranges: [Option.None], repr: BirRepr.Transparent, align: 0u32 },
         BirStructDef { def: 10u32, fields: [BirField { name: "bytes", ty: 3u32, align: 16u32 }], field_ranges: [Option.None], repr: BirRepr.Default, align: 0u32 },
+        BirStructDef { def: 11u32, fields: [fv(2u32)], field_ranges: [.None] },
+        BirStructDef { def: 12u32, fields: [fv(2u32)], field_ranges: box_r },
+        BirStructDef { def: 13u32, fields: [fv(2u32)], field_ranges: nev_r },
+        BirStructDef { def: 14u32, fields: [fv(14u32)], field_ranges: [.None] },
+        BirStructDef { def: 15u32, fields: [fv(2u32)], field_ranges: [.None], linear: true },
+        BirStructDef { def: 16u32, fields: [fv(7u32)], field_ranges: [.None] },
+        BirStructDef { def: 17u32, fields: [fv(16u32)], field_ranges: [.None] },
+        BirStructDef { def: 18u32, fields: [fv(17u32)], field_ranges: [.None] },
+        BirStructDef { def: 19u32, fields: [fv(18u32)], field_ranges: [.None] },
+        BirStructDef { def: 20u32, fields: [fv(19u32)], field_ranges: [.None] },
+        BirStructDef { def: 21u32, fields: [fv(15u32)], field_ranges: [.None], repr: .Transparent },
+        BirStructDef { def: 22u32, fields: [fv(2u32), fv(1u32)], field_ranges: [.None, .None] },
     ]
     assert is_bytes_ty(m, 3u32) && is_bytes_ty(m, 11u32)
-    assert bytes_struct_len_offset(m, m.structs[0]) == .Some(BYTES_LEN_OFFSET)
-    assert bytes_struct_len_offset(m, m.structs[8]) == .Some(BYTES_LEN_OFFSET)
     assert !is_bytes_ty(m, 4u32) && !is_bytes_ty(m, 5u32) && !is_bytes_ty(m, 6u32)
     assert is_string_pool_ty(m, 7u32) && is_string_pool_ty(m, 12u32)
-    assert string_pool_len_offset(m, 7u32) == .Some(BYTES_LEN_OFFSET)
-    assert string_pool_len_offset(m, 12u32) == .Some(BYTES_LEN_OFFSET)
     assert !is_string_pool_ty(m, 8u32) && !is_string_pool_ty(m, 9u32) && !is_string_pool_ty(m, 10u32) && !is_string_pool_ty(m, 13u32)
-
-    // Single-field Vec<u8>-backed Bytes and StringPool report BUF_LEN_OFFSET (8) and exclude
-    // Box<u8>, NonEmptyVec<u8>, Vec<u64>, linear Vec<u8>, aligned/union, and depth-4 wrappers.
-    let mv = empty_module()
-    mv.types = [
-        .Scalar { scalar: .U8 },   // 0
-        .Scalar { scalar: .U64 },  // 1
-        .Buf { elem: 0u32 },       // 2: buf<u8>
-        .Buf { elem: 1u32 },       // 3: buf<u64>
-        .Struct { def: 0u32 },     // 4: Vec<u8>
-        .Struct { def: 1u32 },     // 5: Box<u8>
-        .Struct { def: 2u32 },     // 6: NonEmptyVec<u8>
-        .Struct { def: 3u32 },     // 7: Vec<u64>
-        .Struct { def: 4u32 },     // 8: linear Vec<u8>
-        .Struct { def: 5u32 },     // 9: Bytes { v: Vec<u8> }
-        .Struct { def: 6u32 },     // 10: StringPool { bytes: Bytes }
-        .Struct { def: 7u32 },     // 11: depth-4 wrapper over StringPool
-        .Struct { def: 8u32 },     // 12: Bytes wrapping Box<u8>
-        .Struct { def: 9u32 },     // 13: Bytes wrapping NonEmptyVec<u8>
-        .Struct { def: 10u32 },    // 14: Bytes wrapping Vec<u64>
-        .Struct { def: 11u32 },    // 15: Bytes wrapping linear Vec<u8>
-        .Struct { def: 12u32 },    // 16: @align(16) Bytes { v: Vec<u8> }
-        .Struct { def: 13u32 },    // 17: Union Bytes { v: Vec<u8> }
-        .Struct { def: 14u32 },    // 18: @repr(transparent) Bytes { v: Vec<u8> }
-    ]
-    let f1: fn(str, u32, bool) -> BirField = { nm, ty, priv_f =>
-        BirField { name: nm.clone(), ty, align: 0u32, private: priv_f }
-    }
-    mv.structs = [
-        BirStructDef { def: 0u32, fields: [f1("items", 2u32, false)], field_ranges: [.None] },
-        BirStructDef {
-            def: 1u32, fields: [f1("slot", 2u32, true)],
-            field_ranges: [.Some(STD_BOX_FIELD_RANGE)],
-        },
-        BirStructDef {
-            def: 2u32, fields: [f1("items", 2u32, true)],
-            field_ranges: [.Some(STD_NON_EMPTY_VEC_FIELD_RANGE)],
-        },
-        BirStructDef { def: 3u32, fields: [f1("items", 3u32, false)], field_ranges: [.None] },
-        BirStructDef {
-            def: 4u32, fields: [f1("items", 2u32, false)], field_ranges: [.None], linear: true,
-        },
-        BirStructDef { def: 5u32, fields: [f1("v", 4u32, true)], field_ranges: [.None] },
-        BirStructDef { def: 6u32, fields: [f1("bytes", 9u32, true)], field_ranges: [.None] },
-        BirStructDef { def: 7u32, fields: [f1("pool", 10u32, true)], field_ranges: [.None] },
-        BirStructDef { def: 8u32, fields: [f1("v", 5u32, true)], field_ranges: [.None] },
-        BirStructDef { def: 9u32, fields: [f1("v", 6u32, true)], field_ranges: [.None] },
-        BirStructDef { def: 10u32, fields: [f1("v", 7u32, true)], field_ranges: [.None] },
-        BirStructDef { def: 11u32, fields: [f1("v", 8u32, true)], field_ranges: [.None] },
-        BirStructDef {
-            def: 12u32, fields: [f1("v", 4u32, true)], field_ranges: [.None], align: 16u32,
-        },
-        BirStructDef {
-            def: 13u32, fields: [f1("v", 4u32, true)], field_ranges: [.None], repr: .Union,
-        },
-        BirStructDef {
-            def: 14u32, fields: [f1("v", 4u32, true)], field_ranges: [.None], repr: .Transparent,
-        },
-    ]
-    assert !is_bytes_ty(mv, 4u32)
-    assert is_bytes_ty(mv, 9u32)
-    assert bytes_struct_len_offset(mv, mv.structs[5]) == .Some(BUF_LEN_OFFSET)
-    assert !is_string_pool_ty(mv, 9u32)
-    assert is_string_pool_ty(mv, 10u32)
-    assert string_pool_len_offset(mv, 10u32) == .Some(BUF_LEN_OFFSET)
-    assert !is_bytes_ty(mv, 10u32)
-    assert !is_string_pool_ty(mv, 11u32)
-    for bad_ty in [12u32, 13u32, 14u32, 15u32, 16u32, 17u32, 18u32] {
-        assert !is_bytes_ty(mv, bad_ty)
+    assert !is_string_pool_ty(m, 3u32)
+    assert !is_string_pool_ty(m, 20u32)
+    for bad_ty in [7u32, 15u32, 21u32, 22u32, 23u32, 24u32, 25u32, 26u32] {
+        assert !is_bytes_ty(m, bad_ty)
     }
 
     let memo = abi_memo(m)

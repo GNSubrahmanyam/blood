@@ -28,7 +28,7 @@ pub enum CStrKind {
     StackOrArena { stk: str, alloc_sym: str }
 }
 pub struct CStringTemp { id: u64, ptr: str, len: str, kind: CStrKind }
-pub struct CStrPoolCheck { ptr: str, old_len: str, len_offset: u64, id: u64 }
+pub struct CStrPoolCheck { ptr: str, old_len: str, id: u64 }
 @derive(Copy)
 pub enum CGuard { StringTemp { index: u64 }, Handle { id: u64 } }
 /// `widen` (`sext`/`zext`) is set for a 32-bit `TargetIntPtr` cell, whose Blood word is 64 bits.
@@ -198,8 +198,7 @@ pub fn c_release_blocks(mut out: str, fe: FnEmitter, s: CSite) {
 /// Single-pass UTF-8 check over every mut StringPool tail appended by a C call; traps
 /// utf8_boundary on invalid UTF-8 before any StringPool.get can read the bytes. C's bytes enter
 /// Blood unvalidated without the helper, so an unbound one is the gap, never a fallback symbol
-/// nothing declares. The live length sits at `CStrPoolCheck.len_offset` ([[BYTES_LEN_OFFSET]] or
-/// [[BUF_LEN_OFFSET]]).
+/// nothing declares. The live length sits at [[BUF_LEN_OFFSET]].
 pub fn c_validate_strpools(mut out: str, mut fe: FnEmitter, m: BirModule, memo: EmitMemo, s: CSite) fails { BodyGap } {
     if s.pools.len() == 0 { return }
     let rt_utf8: str = rt_symbol_in(m, memo, "std.rt.str_utf8_valid")?
@@ -215,7 +214,7 @@ pub fn c_validate_strpools(mut out: str, mut fe: FnEmitter, m: BirModule, memo: 
     tpl.push("  br i1 %spv_~n, label %spok_~n, label %spbad_~n\nspbad_~:")
     for sp in s.pools {
         let id = sp.id
-        emit_ir4(mut out, fe, tpl, id, sp.ptr, sp.old_len, rt_utf8, ir_id("", sp.len_offset))
+        emit_ir4(mut out, fe, tpl, id, sp.ptr, sp.old_len, rt_utf8, ir_id("", BUF_LEN_OFFSET))
         inst_trap(mut out, mut fe, "utf8_boundary")
         emit_ir0(mut out, fe, "spok_~:", id)
     }

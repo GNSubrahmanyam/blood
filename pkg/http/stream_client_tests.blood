@@ -1761,10 +1761,12 @@ test "stream client bounds plain TCP recv_upto to exact capacity and enforces ma
             stream_append_capped(mut grow_old, "\r\n", 4098u64, true)
             assert grow_old.len() == 4098u64
             assert grow_old.cap() == 4098u64
+            assert std.bytes.eq(grow_old.view_range(0u64, 4096u64), sec_4096)
             assert std.bytes.eq(grow_old.view_range(4096u64, 4098u64), b"\r\n")
             stream_append_capped(mut grow_old, "tail", std.u64.MAX, true)
             assert grow_old.len() == 4102u64
             assert grow_old.cap() == 8196u64
+            assert std.bytes.eq(grow_old.view_range(0u64, 4096u64), sec_4096)
             assert std.bytes.eq(grow_old.view_range(4096u64, 4102u64), b"\r\ntail")
         }
     }

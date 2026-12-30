@@ -432,16 +432,16 @@ priv fn c_arg_struct_ptr(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule
         coptr
     } else {
         if writable { c_queue_struct_out(m, mut memo.abi, mut s, pty, pptr, "", pf.freeze_u) }
-        if writable && string_pool_len_offset(m, pty) is .Some(len_offset) {
+        if writable && is_string_pool_ty(m, pty) {
             let n = fresh_tmp(mut fe)
             let spolenp = ir_id("%spolenp_", n)
             let spolen = ir_id("%spolen_", n)
             inst_ir3(
                 mut out, fe, "  ~0 = getelementptr inbounds i8, ptr ~1, i64 ~2",
-                spolenp, pptr, ir_id("", len_offset),
+                spolenp, pptr, ir_id("", BUF_LEN_OFFSET),
             )
             push_ir_load(mut out, fe, spolen, "i64", spolenp, 8)
-            s.pools.push(CStrPoolCheck { ptr: pptr.clone(), old_len: spolen, len_offset, id: n })
+            s.pools.push(CStrPoolCheck { ptr: pptr.clone(), old_len: spolen, id: n })
         }
         pptr
     }
