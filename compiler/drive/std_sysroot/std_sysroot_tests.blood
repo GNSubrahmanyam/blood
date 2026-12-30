@@ -3235,7 +3235,7 @@ test "frozen std-store resolves own-file and sibling private expand_derives targ
     }
 }
 
-test "K2 sysroot v6 rejects older manifests, validates dev_runtime fields, and copies dev_runtime on mount" {
+test "K2 sysroot v7 rejects older manifests and validates/copies dev_runtime on mount" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-k2-v2-dev-rt")?
         defer { std.os.remove_all(dir) ?? () }
@@ -3247,9 +3247,9 @@ test "K2 sysroot v6 rejects older manifests, validates dev_runtime fields, and c
         assert build_query_std_in(mut disk, src, "$dir/sysroot", env)?.code == 0u8
         k2_test_thaw("$dir/sysroot")
         let base = (k2_std_manifest(mut disk, "$dir/sysroot")?) ?? fail NotFound {}
-        assert base.format_version == 6u8 && !base.source_tree.is_zero() && base.dev_runtime is .None
+        assert base.format_version == 7 && !base.source_tree.is_zero() && base.dev_runtime is .None
 
-        // v1..v5 domain envelopes are rejected.
+        // v1..v6 domain envelopes are rejected.
         let v1_env = blood.store_v2.envelope("b2.drive.k2-sysroot.v1", blood_core.packed(base))
         std.sys.Fs.write("$dir/sysroot/$K2_MANIFEST_NAME", v1_env)?
         assert k2_manifest_refused(mut disk, "$dir/sysroot", identity.image)
@@ -3265,14 +3265,18 @@ test "K2 sysroot v6 rejects older manifests, validates dev_runtime fields, and c
         let v5_env = blood.store_v2.envelope("b2.drive.k2-sysroot.v5", blood_core.packed(base))
         std.sys.Fs.write("$dir/sysroot/$K2_MANIFEST_NAME", v5_env)?
         assert k2_manifest_refused(mut disk, "$dir/sysroot", identity.image)
+        let v6_env = blood.store_v2.envelope("blood.drive.std-sysroot.v6", blood_core.packed(base))
+        std.sys.Fs.write("$dir/sysroot/$K2_MANIFEST_NAME", v6_env)?
+        assert k2_manifest_refused(mut disk, "$dir/sysroot", identity.image)
 
-        // v6 domain with format_version = 1..5 is rejected.
+        // v7 domain with format_version = 1..6 is rejected.
         let bad_ver = K2StdManifest { format_version: 1u8, ..base.clone() }
         assert !k2_manifest_ok(bad_ver, identity.image)
         assert !k2_manifest_ok(K2StdManifest { format_version: 2u8, ..base.clone() }, identity.image)
         assert !k2_manifest_ok(K2StdManifest { format_version: 3u8, ..base.clone() }, identity.image)
         assert !k2_manifest_ok(K2StdManifest { format_version: 4u8, ..base.clone() }, identity.image)
         assert !k2_manifest_ok(K2StdManifest { format_version: 5u8, ..base.clone() }, identity.image)
+        assert !k2_manifest_ok(K2StdManifest { format_version: 6, ..base.clone() }, identity.image)
 
         // Zero or mismatched source_tree is rejected, even when key is recomputed for zero.
         let zero_tree = K2StdManifest { source_tree: blood_core.ContentDigest.zero(), ..base.clone() }

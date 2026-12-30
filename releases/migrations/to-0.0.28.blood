@@ -2,6 +2,11 @@
 //
 // Struct-field additions and behavioral changes are recorded as type-keyed
 // `.Note` entries because fields are not top-level items.
+//
+// Other wire/behavioral changes without a single-symbol rewrite (for UPGRADE.md):
+// - `blood_core.CACHE_FORMAT` bumped from 47 to 48 (older local compiler cache
+//   entries are invalidated and rebuilt) for `PkgMeta.test_allow_ffi` and
+//   `SigShellRow.is_test_batch`.
 
 Migration {
     schema_version: 1
